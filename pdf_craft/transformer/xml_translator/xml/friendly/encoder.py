@@ -2,6 +2,7 @@ from collections.abc import Callable
 from html import escape as escape_html
 from io import StringIO
 from xml.etree.ElementTree import Element
+from ....whitespace import WhiteSpace, mode_for, normalize, can_indent
 
 from .tag import TagKind
 from .transform import element_to_tag
@@ -27,48 +28,49 @@ def _escape_text(text: str) -> str:
     return escape_html(text, quote=False)
 
 
-_TINY_TEXT_LEN = 35
-
-
 def _encode_element(
     buffer: StringIO,
     element: Element,
     indent: int,
     depth: int,
     escape: Callable[[str], str],
+    inline: bool = False,
+    inherited: WhiteSpace = WhiteSpace.NORMAL,
 ) -> None:
-    _write_indent(buffer, indent, depth)
+    mode = mode_for(element, inherited)
+    if not inline:
+        _write_indent(buffer, indent, depth)
     if len(element) == 0 and not element.text:
         tag = element_to_tag(element, TagKind.SELF_CLOSING)
         buffer.write(str(tag))
     else:
-        text = (element.text or "").strip()
+        text = normalize(element.text or "", mode)
         opening_tag = element_to_tag(element, TagKind.OPENING)
         closing_tag = element_to_tag(element, TagKind.CLOSING)
         buffer.write(str(opening_tag))
-        is_one_line = len(text) <= _TINY_TEXT_LEN and len(element) == 0 and "\n" not in text
-        if text:
-            if not is_one_line:
-                buffer.write("\n")
-                _write_indent(buffer, indent, depth + 1)
+        # Only structural inter-block gaps are disposable indentation. Mixed
+        # text/inline content follows the same policy used during acceptance.
+        pretty = can_indent(element, mode)
+        if text and not pretty:
             buffer.write(escape(text))
 
         for child in element:
-            buffer.write("\n")
+            if pretty:
+                buffer.write("\n")
             _encode_element(
                 buffer=buffer,
                 element=child,
                 indent=indent,
                 depth=depth + 1,
                 escape=escape,
+                inline=not pretty,
+                inherited=mode,
             )
-            child_tail = (child.tail or "").strip()
-            if child_tail:
-                buffer.write("\n")
-                _write_indent(buffer, indent, depth + 1)
+            child_tail = normalize(child.tail or "", mode)
+            if child_tail and not pretty:
                 buffer.write(escape(child_tail))
 
-        if not is_one_line:
+        if pretty and len(element):
             buffer.write("\n")
             _write_indent(buffer, indent, depth)
 

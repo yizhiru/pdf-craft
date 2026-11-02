@@ -1,6 +1,6 @@
 # 增量提取与翻译回调
 
-操作仍然返回完整产物。回调只表示部分内容已经完成，不能代替整个任务成功的结果。
+操作仍然返回完整产物。PDF 提取回调表示处理后页面形成的已闭合内容，其他内容回调表示部分处理已完成，不能代替整个任务成功的结果。
 同步和异步回调均可使用；异步回调会被等待。回调抛错或取消任务会终止操作，最终 PCEX／EPUB
 只在校验、封装成功后提交。
 
@@ -8,7 +8,7 @@
 
 | 操作 | 内容回调 | 产物 |
 | --- | --- | --- |
-| PDF → PCEX 提取 | `ExtractionOptions.on_body` / `on_footnote` | 独立 PCEX XML `Element` 快照 |
+| PDF → PCEX 提取 | `ExtractionOptions.on_body` / `on_footnote` | 逐页处理结果的独立 PCEX XML `Element` 快照 |
 | PCEX 翻译、Markdown 或 EPUB 渲染 | `on_body` / `on_footnote` | `ParagraphContent[SourceRegion]`，一整个自然段 |
 | PCEX → PDF 回填或翻译 | `on_body` / `on_footnote` | `PDFParagraphContent`，附最终排版的完整自然段 |
 | 已有 EPUB 翻译 | `on_body` | `EpubFragmentContent`，一个原子翻译片段 |
@@ -16,14 +16,14 @@
 
 内容、几何与元信息值类型可从 `pdf_craft` 导入；XML 快照使用标准库
 `xml.etree.ElementTree.Element`。内容回调与 `on_extraction_event`、`on_translation_event`
-等进度事件分开。流式翻译的全书总量在未知时可为 `None`，不要依赖初始百分比。
+等进度事件分开。标准 PCEX/EPUB 翻译在操作 STARTED 前扫描总 words 与 unit 数；words 进度不代表内容回调或文件发布已同步完成。
 回调 API 的首次发布见 [2.5.0 更新日志](../changelog/v2.5.0.md)，EPUB 可选定位的修复见
 [2.5.1 更新日志](../changelog/v2.5.1.md)。
 
 ## PDF 提取
 
 ```python
-from pdf_craft import AsyncPDFCraft, ExtractionOptions, FootnoteOptions
+from pdf_craft import AsyncPDFCraft, ExtractionOptions
 
 async def body(element):
     print(element.tag, list(element.iter("fragment")))
@@ -34,7 +34,7 @@ async def footnote(element):
 extraction = await AsyncPDFCraft(pdf_options).extract_pdf(
     "book.pdf", "book.pcex",
     ExtractionOptions(
-        footnotes=FootnoteOptions(), on_body=body, on_footnote=footnote,
+        footnotes=True, on_body=body, on_footnote=footnote,
     ),
 )
 ```
@@ -45,11 +45,30 @@ extraction = await AsyncPDFCraft(pdf_options).extract_pdf(
 XML 树是独立的快照，用户可以持有和修改，不会影响最终文件。
 
 fragment 保留来源页码、source_order 和像素 bbox，最终 `pages.xml` 提供页面几何信息；
-asset_hash 引用提取资源，并非内嵌图片数据。回调属于传统跨页解析阶段，早于全局目录页排除、
-标题层级定稿、标点规范化和可选脚注修正，不是最终章节文件的逐节点重放。未确定归属的脚注
-来源仍在正文中保留，并在页级归属闭合后按阅读顺序经 `on_body` 交付，不在后页之后作为
-EOF 附录补交；必要等待与积压保存在磁盘。投影为空的 fragment 不丢失来源身份。
-最终结构和资源以完整归档为准。
+asset_hash 引用提取资源，并非内嵌图片数据。
+
+提取采用逐页管道：初级 OCR 快照不可变，当前页及存在的相邻初级输入就绪就可执行该页 JEV，
+需要时立即进入该页 LLM。LLM 只看到当前页 JEV 评分，相邻页只提供初级内容，既不显示也不等待
+邻页评分或精修结果。第1页OCR未完成而第2、3、4页已就绪时，第3页的JEV/LLM可以启动；
+正文交付仍保持页序。跨窗口脚注身份和正文前驱在组段时绑定，不反向污染请求输入。
+任务乱序完成后按输入页序增量梳理正文和脚注，必要跨页输入到齐、自然段或
+定义闭合就交付；无需精修的页直接使用初级结果。两条通道分别有序、恰好一次，结束时不重复回放。
+
+这替代 2.6.7 hotfix 暂时恢复的精修前预览：启用精修时，回调来自处理后的页面，不先发一份
+初级结果再重发修正版。初步标题层级、目录页和章节组织仍可能不同于最终 PCEX；TOC 的全局
+整理不要求反映到已交付自然段，也不能阻塞它们。回调不是最终章节 XML 的镜像。
+
+生产使用有界页窗口和背压，等待输入不占供应商请求槽；已完成内容与通知积压落磁盘。
+回调异常和取消终止操作，最终文件只在校验封装成功后发布，收到内容不表示任务成功。
+维护时必须用屏障回归验证：后续 OCR、其他页 JEV、TOC 尚未完成时，已就绪的下游工作和内容
+仍持续产生。设计动机及明确舍弃邻页评分的工程取舍见[PDF 提取流式设计](../design/pdf-extraction-streaming.md)。
+
+### 分析缓存迁移
+
+原始 OCR 页继续作为来源证据，沿用已有 OCR 缓存规则。目录、章节、furniture 等派生文件
+从本次已采用内容重新生成；仅存在 `toc.xml` 不代表有效。旧派生产物没有输入／配置有效性
+指纹，因此不作为本次分析输入。中间结果和降级语义结果不能覆盖 OCR 证据。
+既有 PCEX 格式及身份不变；重新提取 PDF 时，章节 ID 根据最终采用的标题集合重新分配。
 
 ## EPUB 翻译
 
@@ -178,6 +197,11 @@ await craft.patch_pdf_with_extraction("source.pdf", extraction, "book.pdf",
 
 ### 顺序、取消与成本
 
+PCEX 翻译只有在输入成功生产完毕后，才能根据队列为空判定结束。依赖标题的 furniture
+等待标题的最终结果（包括明确的 fallback）；正文和脚注各自排空待交付内容后才结束通道。
+输入扫描失败或取消不算正常 EOF。任务成功包括回调交付完成和最终文件完成，静默遗漏内容
+不属于合法降级。
+
 每条通道内按顺序交付，两条通道无总时序保证。异步回调会被等待，交付通过磁盘与 OCR/LLM
 执行容量隔离；已完成乱序文档连同来源上下文落盘，不在队首阻塞时持有全书原文 DOM。
 没有对应回调时跳过额外 Markdown 展示、公共区域/事件对象和 PDF 布局导出。
@@ -276,3 +300,18 @@ PCEX 翻译的 metadata/正文/脚注/资产/furniture 就绪任务共用一个 
 在磁盘等待，不占执行槽。标题定稿/fallback 立即释放对应依赖；资产只等待必要原文 lookahead，
 上下文最多 480 字符。正文与脚注回调各自有序，可以早于按序渲染消费；进度事件按实际执行交错。
 详见[进度与调度](TRANSLATION_PROGRESS.md#pcex-调度与交付)。
+
+## 局部完成与回填实时性（2.6.7）
+
+PAGE 的 stage 7 / COMPLETED 表示该页 OCR、JEV、按需 LLM 精修及必要校验结束，不等 TOC、自然段组装或文件发布。操作级完成才表示产物成功；后续恢复不会重开已完成的页单元。
+
+EPUB 的独立原子片段通过翻译与填充验收后就进入有序交付，不按整章攒回调。同一原子单位跨多个分组，或外层单位还可能失败时，必须先收齐其自身结果；不会把后续需要撤回的半份译文发给调用者。
+
+PDF 回填由正文、脚注、家具的就绪结果共同驱动。家具按页片段/共享模板处理，一份模板结果供引用它的页面复用。Metadata 不参与排版，在最后汇合。完整自然段第一阶段跨 bbox 统一排版，关联页的所有必要内容和家具齐备后进行第二阶段页内调整；每个自然段就绪即初排一次并按页落盘，每页只等待直接覆盖它的段落与家具，不等待传递连通的整组页面。跨页自然段的全部区域定稿后才回调，最终文件再按原页序组装。正文/脚注通知各自保序，不额外施加两个通道之间的全局顺序。
+
+Words、内容回调与文件完成是不同观察面，各自尽早报告，不追求同步。慢回调、保序等待和必要的跨页依赖仍可能造成通知间隔；不能以此增加整章/全书屏障。自定义整章 translator 的兼容路径依然遵守其批接口，不承诺标准 XMLTranslator 的增量能力。
+
+独立 PDF 页面排版不继承其他先完成页面的字号。标题只参考当前页的正文；没有正文参考时使用配置的标题 fallback。原有按序批量排版仍保留前文正文字号规则。
+
+页面精校由独立的 `refinement=Refinement(...)` 开启，必须同时提供 JEV、LLM 和执行器；
+即使 `footnotes=False` 也可精校正文。关闭脚注时不会产生 `on_footnote` 内容回调。

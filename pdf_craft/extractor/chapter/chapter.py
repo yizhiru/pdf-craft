@@ -42,6 +42,7 @@ class TextSource:
     classification: str
     text: str
     content: tuple
+    first_line_inset: float | None = None
 
 
 @dataclass
@@ -62,6 +63,8 @@ class SourceAsset:
     caption: Content = field(default_factory=list)
     asset_hash: str | None = None
     reading_order: int | None = field(default=None, compare=False, repr=False)
+    # Runtime OCR evidence, like SourceTextFragment.source; not PCEX schema.
+    source: TextSource | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.ref not in {"image", "table", "formula"}:
@@ -158,7 +161,7 @@ def narrative_texts(chapter: Chapter) -> Generator[TextFlowItem, None, None]:
                 yield item
 
 
-def decode(element: Element, *, allow_legacy: bool = True) -> Chapter:
+def decode(element: Element, *, allow_legacy: bool = False) -> Chapter:
     if not allow_legacy:
         if element.tag != "chapter": raise ValueError("PCEX v3 chapter root must be <chapter>")
         _attributes(element, {"id", "level"})
@@ -203,7 +206,12 @@ def encode(chapter: Chapter) -> Element:
         container = Element("references")
         for ref in refs: container.append(_encode_reference(ref))
         root.append(container)
-    return indent(root)
+    return indent_chapter(root)
+
+
+def indent_chapter(root: Element) -> Element:
+    """Format structure without changing PCEX's semantic mixed content."""
+    return indent(root, preserve_tags={"fragment", "title", "content", "caption"})
 
 
 def _decode_flow(element: Element, refs: dict[tuple[int, int], Reference], *, allow_legacy: bool = True) -> FlowItem:
@@ -344,10 +352,11 @@ def _decode_reference(element: Element, *, allow_legacy: bool = True) -> Referen
     try: page, order = map(int, element.get("id", "").split("-", 1))
     except ValueError as error: raise ValueError("<references><ref> has invalid id") from error
     mark_el = element.find("mark")
-    if mark_el is None or mark_el.text is None: raise ValueError("<references><ref> missing required <mark>")
+    if mark_el is None: raise ValueError("<references><ref> missing required <mark>")
     if not allow_legacy: _attributes(mark_el, set())
     from .mark import transform2mark
-    mark = transform2mark(mark_el.text) or mark_el.text
+    mark_text = mark_el.text or ''
+    mark = transform2mark(mark_text) or mark_text
     flow = element.find("flow")
     if flow is not None:
         if not allow_legacy: _attributes(flow, set())

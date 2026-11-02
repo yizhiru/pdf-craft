@@ -61,7 +61,7 @@ from .pdf.vendor_ocr import (
     VendorOCRResponse,
     create_vendor_ocr_request,
 )
-from .footnote import FootnoteOptions, FootnoteRefinement
+from .refinement import Refinement
 from .metering import AbortedCheck, InterruptedKind, OCRTokensMetering
 from .ocr_config import (
     DeepSeekOCR2LocalConfig,
@@ -112,3 +112,5 @@ from .progress import ProgressEvent, ProgressEventKind, OperationKind, UnitKind,
 
 from .usage import RequestUsage, Usage, UsageCollector, UsageReport
 from .size import pcex_words_count, epub_words_count
+
+from .request_events import RequestEvent, RequestKind, RequestOutcome, RequestCallback

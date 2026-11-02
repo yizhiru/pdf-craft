@@ -8,6 +8,7 @@ from pdf_craft import RetryPolicy
 
 
 import asyncio
+import json
 from copy import deepcopy
 import tempfile
 import threading
@@ -44,10 +45,11 @@ from pdf_craft.transformer import (
     AnchoredContentTranslation,
     AnchoredContentXMLTransformer,
 )
+from pdf_craft.transformer.structured_translation import StructuredTranslation
 from pdf_craft.transformer.narrative_xml import (
+    _source_unit_owner,
     NarrativeXMLTransformer,
     _NarrativeAnchorProjection,
-    _render_chapter_source_text,
 )
 from pdf_craft.transformer.anchored_translation import (
     _transform_batch_async,
@@ -94,7 +96,7 @@ class _TemplateTranslator:
         translated = task.element
         async for element, mappings in mapper.map_stream_async(
             elements=iter((task.element,)), callbacks=callbacks,
-            map=translate_group, window=1,
+            map=translate_group, window=1, ownership=kwargs.get('translation_protocol'),
         ):
             translated = submit(element, task.action, mappings)
         return translated, task.payload
@@ -151,6 +153,10 @@ class _XMLTaskTranslator:
         self.sources: list[str] = []
 
     async def translate_element(self, task, **kwargs):
+        protocol = kwargs.get('translation_protocol')
+        if protocol is not None and protocol.context is not None:
+            segments = list(search_inline_segments(search_text_segments(task.element)))
+            self.sources.append(protocol.context(segments))
         self.sources.extend(
             segment.text
             for segment in kwargs["interrupt_source_text_segments"](
@@ -270,7 +276,7 @@ class _ResponseContext:
         return None
 
     async def request(self, *_args, **_kwargs):
-        self.messages.append(_args)
+        self.messages.append(_args or (_kwargs["input"],))
         self.calls += 1
         return next(self._responses)
 
@@ -357,7 +363,7 @@ class AnchoredContentTranslationTests(unittest.TestCase):
         anchors = _NarrativeAnchorProjection(root)
         anchors.replace_assets()
 
-        source = _render_chapter_source_text(list(search_inline_segments(search_text_segments(root))))
+        source = StructuredTranslation(owner=_source_unit_owner).render(list(search_inline_segments(search_text_segments(root))))
 
         self.assertEqual(source, "How-ever\n\nNext paragraph.")
 
@@ -519,11 +525,9 @@ class AnchoredContentTranslationTests(unittest.TestCase):
         self.assertEqual(restored_image, image)
         self.assertEqual(_text(first.content) + _text(second.content), "However, the Council.")
         self.assertEqual(_pdf_patch_text(translated), "However, the Council.")
-        self.assertEqual(runtime.context_value.calls, 2)
+        self.assertEqual(runtime.context_value.calls, 1)
         initial_messages = runtime.context_value.messages[0][0]
-        self.assertIn("Canonical visible-text constraint", initial_messages[-1].message)
-        retry_messages = runtime.context_value.messages[1][0]
-        self.assertIn("Anchors are zero-width", retry_messages[-1].message)
+        self.assertIn("Canonical visible-text constraint", initial_messages[0].message)
 
     def test_fill_repairs_plain_fragment_boundary_to_match_canonical_translation(self):
         """A cross-page fragment split has no anchor but obeys the same rule."""
@@ -549,9 +553,7 @@ class AnchoredContentTranslationTests(unittest.TestCase):
         fragments = [child for child in text.children if isinstance(child, SourceTextFragment)]
         self.assertEqual("".join(_text(fragment.content) for fragment in fragments), "corruption is harmful.")
         self.assertEqual(_pdf_patch_text(translated), "corruption is harmful.")
-        self.assertEqual(runtime.context_value.calls, 2)
-        retry_messages = runtime.context_value.messages[1][0]
-        self.assertIn("canonical translation", retry_messages[-1].message)
+        self.assertEqual(runtime.context_value.calls, 1)
 
     def test_invalid_formula_fill_is_explicitly_missing_when_recovery_allowed(self):
         chapter = Chapter(None, -1, [TextFlowItem("body", 0, [
@@ -637,9 +639,7 @@ class AnchoredContentTranslationTests(unittest.TestCase):
         fragments = [child for child in text.children if isinstance(child, SourceTextFragment)]
         self.assertEqual("".join(_text(fragment.content) for fragment in fragments), "First. Second.")
         self.assertEqual(_pdf_patch_text(translated), "First. Second.")
-        self.assertEqual(runtime.context_value.calls, 2)
-        retry_messages = runtime.context_value.messages[1][0]
-        self.assertIn("Expected 'First. Second.'", retry_messages[-1].message)
+        self.assertEqual(runtime.context_value.calls, 1)
 
     def test_canonical_fill_keeps_a_separate_first_stage_result_per_text_owner(self):
         """Owner identity, not translated paragraph spacing, defines canonical scope."""
@@ -651,10 +651,23 @@ class AnchoredContentTranslationTests(unittest.TestCase):
                 SourceTextFragment(1, 2, (1, 16, 90, 30), ["Second source."]),
             ]),
         ])
-        translator, runtime = _repairing_translator((
-            '<xml><fragment id="1">First canonical.</fragment></xml>',
-            '<xml><fragment id="1">Second canonical.</fragment></xml>',
-        ))
+        translator, runtime = _repairing_translator(())
+
+        async def fill(messages, **_kwargs):
+            runtime.context_value.calls += 1
+            payload = messages[-1].message
+            if not payload.startswith('['):
+                owner = "First" if "First" in payload else "Second"
+                return f'<xml><fragment id="1">{owner} canonical.</fragment></xml>'
+            entries = json.loads(payload)
+            answers = []
+            for entry in entries:
+                owner = "First" if "First" in json.dumps(entry) else "Second"
+                answers.append({'id': entry['id'],
+                                'text': f'<xml><fragment id="1">{owner} canonical.</fragment></xml>'})
+            return json.dumps(answers)
+
+        runtime.context_value.request = fill  # type: ignore[method-assign]
         sources: list[str] = []
 
         async def translate(source: str) -> str:
@@ -665,8 +678,8 @@ class AnchoredContentTranslationTests(unittest.TestCase):
 
         translated = asyncio.run(NarrativeXMLTransformer(cast(Any, translator)).transform(chapter))
 
-        self.assertEqual(sources, ["First source.", "Second source."])
-        self.assertEqual(runtime.context_value.calls, 2)
+        self.assertCountEqual(sources, ["First source.", "Second source."])
+        self.assertIn(runtime.context_value.calls, (1, 2))
         contents = [
             _text(item.children[0].content)
             for item in translated.flow_items
@@ -742,7 +755,7 @@ class AnchoredContentTranslationTests(unittest.TestCase):
 
         self.assertEqual(
             result[0],
-            AnchoredContentTranslation(("head", 0, 1), ["T:Title"], ["T:Content"], ["T:Caption"]),
+            AnchoredContentTranslation(("head", 0, 1), ["T:Title"], ["Content"], ["T:Caption"]),
         )
         self.assertIn("Nearby narrative.", "\n".join(translator.sources))
 

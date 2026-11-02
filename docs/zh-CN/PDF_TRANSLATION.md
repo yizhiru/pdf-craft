@@ -191,10 +191,7 @@ traceback 会写入日志。若所有需要写回的页面都退回，则抛出 
   范围内，以及每个章节页面是否具有对应的几何记录。它不验证结果目录是否确实由该源 PDF
   提取而来，因此调用方应自行确保二者匹配；开启 `error_policy=True` 后，能归属到某页的
   几何错误可以按策略让该页保留原始 PDF 内容。
-- 写回前，Ghostscript 会将每个源页的非 Annotation 内容编译为无字体的纯视觉底图。源矢量
-  文字仍以线条显示，但不再可选中、搜索或提取；隐藏 OCR 文字也会被移除。源页完整的
-  `/Annots` 数组会在译文之上重新挂载，因此链接、高亮、批注、表单控件及其他 PDF Annotation
-  保持独立且可交互。译文是唯一普通可选择的文字层。
+- 默认写回保留源页字体和图形。在绘制背景遮罩和 Qt 译文前，逐字符删除边界框与带 padding 的遮罩相交或碰边的原文字，包括不可见 OCR 文字；遮罩外原文字仍可选中。共享 Form 按使用位置分别编辑。若命中用作图形裁剪路径的文字，则报页面合成错误，避免改变图形。视觉 Stamp 会展平，交互批注在译文上方恢复。仅显式使用旧转轮廓编译器时需要 Ghostscript。
 - 写回只处理 `role` 为 `body` 或 `heading` 的 `TextFlowItem`。图片、表格以及其他
   布局不会成为可替换项。
 - 正文译文优先在对应 OCR bbox 内排版。默认排版策略会在允许的字号范围内寻找可容纳的
@@ -221,7 +218,7 @@ craft.patch_pdf_with_extraction(
 不是公开输入。省略 `translation_id` 时写回当前 PCEX 根内容；显式指定时选择对应翻译版本的
 正文、metadata 和可选 furniture。anchored 图片/表格文字没有字段级 PDF 坐标，本轮不会写回
 PDF。这个入口不会调用 OCR 或 LLM。PDF 写回使用 `pypdf`、`reportlab`、PySide6/Qt、
-本机 Ghostscript，以及 Poppler（默认用于局部背景取色，也可使用调用方提供的 `AsyncPDFHandler`）进行局部背景取色；在依赖被移除或
+`pdfminer.six`，以及 Poppler（默认用于局部背景取色，也可使用调用方提供的 `AsyncPDFHandler`）进行局部背景取色；在依赖被移除或
 非标准安装的环境中，底层导入失败会抛出 `RuntimeError`。
 
 ### 调整写回排版
@@ -254,6 +251,11 @@ await pipeline.patch(Path("input.pdf"), Path("translated.pdf"), translated_extra
 当 `PatchTextOptions` 或某个 `PatchTextStyle` 未指定 `max_font_size` 时，文字按 bbox 的可用几何空间自动寻找最大可行字号，而不是采用某个默认视觉字号。搜索会从内部初始探测值开始，持续扩张直到下一字号无法放入来源 bbox；实际结果始终由最大可行字号决定。调用方显式提供数值 `max_font_size`（包括 `12`）时，该数值仍是硬上限。
 
 ### 标题层级与有界布局窗口
+
+普通排版可以利用原框外、邻近内容之前的真实空白；原框底边是目标线，不是绝对限制。
+但已经与原框相交的邻框仍是保护对象：初排和页级字号归一化不能继续向相交的一侧扩出
+原框。嵌套等无法可靠判断上下关系的框保守地保护两侧。这是防止排版放大已有重叠，
+不负责修复源框本身的交集。标题溢出和最小字号强制写入仍遵循原有规则。
 
 PDF 写回把一个 `TextFlowItem` 视为一段连续文本流，即使它的来源 bbox 跨多个页面也如此。
 第一阶段为整段选择统一字号；一整行若放不下当前 bbox，会整体移入下一个 bbox，绝不会在单个
@@ -296,15 +298,11 @@ options = PatchTextOptions(
 
 ### 写回的页面与文本层
 
-写回不会将整页通过 `AsyncPDFDocument.render_page()` 栅格化。Ghostscript 先将源页的非 Annotation 内容
-编译为无字体的纯视觉底图，再依次合并独立的矩形擦除 overlay 和由 Qt `QTextLayout` / PDF paint
-device 生成的译文文本 overlay。因此扫描页仍会自然保留扫描背景，原生 PDF 页也不会因写回而压扁；
-源文字与隐藏 OCR 文字均不再可选择、搜索或提取，译文是唯一普通可选择的文字层。原 `/Annots` 数组
-会在译文之上重新挂载，链接、高亮、批注、表单控件等 Annotation 保持独立且可交互。
+默认写回保留源页字体和图形。在绘制背景遮罩和 Qt 译文前，逐字符删除边界框与带 padding 的遮罩相交或碰边的原文字，包括不可见 OCR 文字；遮罩外原文字仍可选中。共享 Form 按使用位置分别编辑。若命中用作图形裁剪路径的文字，则报页面合成错误，避免改变图形。视觉 Stamp 会展平，交互批注在译文上方恢复。仅显式使用旧转轮廓编译器时需要 Ghostscript。
 
 擦除会先以 padding 扩大每个来源 bbox，然后只渲染原始页来计算该矩形内按频次加权的 RGB 中位背景色，
 再以这个颜色完整覆盖扩展矩形。渲染页不会作为输出页。当前擦除不恢复纸张纹理、表格线、公式或插图。
-写回需要本机具备 PySide6/Qt、Ghostscript、Poppler（默认用于局部背景取色，也可使用调用方提供的 `AsyncPDFHandler`）和可用字体；省略或
+写回需要本机具备 PySide6/Qt、Poppler（默认用于局部背景取色，也可使用调用方提供的 `AsyncPDFHandler`）和可用字体；省略或
 留空 `font_name` 时，会从 Qt 字体库自动选取一个本机真实字体并在整次写回中固定。显式指定的字体只是
 优先选择，Qt 找不到指定字体或字形时会使用系统 fallback，不会因此中断写回。
 
@@ -317,6 +315,10 @@ device 生成的译文文本 overlay。因此扫描页仍会自然保留扫描�
 降级，整份 PDF 不会因此失败。设为 `False` 可主动使用相同的 plain-text 行为。矢量公式片段会附带
 plain-text 的 PDF `/ActualText` 语义替代；这不是完整的 tagged PDF，因此不同阅读器中公式相对正文的
 拖选与复制顺序不作保证。
+
+公式片段只携带实际用到的字形轮廓，保留 TeX 对应字号的 optical size 和基线度量，
+避免每种拟合字号都为几个字符嵌入整套 Type1 字体。原 PDF 图形和普通译文继续使用
+既有资源及文本层。
 
 ## 原子 API
 
@@ -360,10 +362,11 @@ narrative 与 metadata 固定翻译；`with_anchored` 和 `with_furniture` 只�
 | `page_indexes` | `None` | 只处理指定的 1-based 页面索引 |
 | `ocr_size` | `"gundam"` | 选择 OCR preset；不同 preset 的质量、速度和资源消耗取决于所选 backend |
 | `dpi` | `None` | 控制 PDF 页面渲染分辨率 |
-| `max_page_image_file_size` | `None` | 限制页面图片大小，必要时调整分辨率 |
+| `max_page_image_file_size` | `None` | PNG 实际编码字节数上限（正整数），包括提交给 OCR 供应商的请求图片 |
 | `max_ocr_tokens` / `max_ocr_output_tokens` | `None` | 限制 OCR 请求的 token 数 |
 | `includes_cover` | `False` | 生成封面图片 |
-| `footnotes` | `None` | `None` 关闭脚注；`FootnoteOptions()` 使用传统算法；配置 `FootnoteRefinement` 后启用 JEV + LLM 矫正 |
+| `footnotes` | `False` | 是否提取脚注 |
+| `refinement` | `None` | 独立的页面精校配置，必须成套提供 JEV + LLM 及执行器；关闭脚注时也可开启 |
 | `includes_furniture` | `True` | 将 native PDF 的页眉、页脚和页码等页面 furniture 保留为 `furnitures.xml`；不翻译它们 |
 | `extract_book_metadata` | `False` | 从前几页 OCR 提取书目元数据 |
 | `metadata_llm` | `None` | 开启 `extract_book_metadata=True` 时必需的独立 LLM；不复用 `toc_llm` |
@@ -375,6 +378,12 @@ narrative 与 metadata 固定翻译；`with_anchored` 和 `with_furniture` 只�
 | `on_body` / `on_footnote` | `None` | 提取过程中接收独立 PCEX XML 快照 |
 | `on_metadata` | `None` | 一次性接收定稿后的 `MetadataContent` |
 | `context` | `None` | 调用方持有的 `ExtractionContext`，用于页面几何和活跃期间的资源访问 |
+
+设置 `max_page_image_file_size` 后，先按预设 DPI 生成 PNG，只有实际编码字节数超限
+才降低 DPI 并重新生成；每张图片最多生成 5 次，包含首次。调整幅度依据每轮实测大小，
+已达标的页面不提前降 DPI。最终供应商请求图片（包括脚注第二轮）在 URL 解析或上传前
+再次检查；无法满足上限时沿用现有错误策略报告失败，不发送超限图片。`None` 表示不限制，
+库不假定所有供应商共有固定的 10 MB 上限。
 
 页面渲染和 OCR 的降级通过门面或单次操作的 `error_policy` 配置，不属于
 `ExtractionOptions`。详见[错误处理与迁移指南](ERROR_HANDLING.md)。
@@ -435,3 +444,11 @@ backend 配置指南；已有 EPUB 的翻译和其 LLM 参数请参考 EPUB 翻�
 统一策略、默认严格失败和全局全部降级的规则见 [错误处理](ERROR_HANDLING.md)。
 
 翻译进度使用原文 words 累计值，见[统一计数和事件约定](TRANSLATION_PROGRESS.md)。
+
+
+纯 PDF 读取和渲染仍统一使用 Poppler。字符删除属于编辑操作，其字体/CMap 与内容流辅助读取可使用 pdfminer、pypdf，不为提取增加前置门禁。字符定位遵循 ExtGState 字体设置；屏幕底图保留 Hidden/NoView Stamp 的不可见状态。
+
+
+页面精校明确排除（`ignored`）的区域不会作为未识别文字重新进入 furniture。
+这不影响未被正文或排除区域覆盖的原生页眉、页码等家具。排除意味着不提取、
+不翻译该来源，不等于擦除原 PDF 底图；关闭脚注时仍可能保留原文脚注。

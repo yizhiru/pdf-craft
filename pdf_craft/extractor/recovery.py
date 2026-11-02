@@ -2,7 +2,7 @@
 
 Only the recovery path scans source pages. It rebuilds surviving contiguous
 runs separately, so no reference or continuation can cross a discarded page.
-OCR caches and already delivered previews are never rewritten/replayed.
+OCR caches remain evidence. Primary extraction callbacks do not assert final adoption.
 """
 from __future__ import annotations
 
@@ -10,14 +10,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
+import pickle
+import sqlite3
+from contextlib import closing
 from xml.etree.ElementTree import ParseError
 
 from ..common import read_xml, save_xml, AssetHub
 from .toc import TocInfo
-from .chapter.toc_identity import chapter_ids, retained_toc
 from ..concurrency import NonContinuableError
 from ..error import InterruptedError, NoUsableOCRPagesError, PDFError
-from ..document.validation import ChapterTocMismatch
+from ..document.validation import ChapterTocMismatch, FurnitureValidationError
 from ..policies import AllFallbackError, ErrorCallbackError, FailureCategory, FailureLocation
 from .._policy import recover
 from ..runtime import IO_DOMAIN, worker_iter
@@ -29,8 +31,8 @@ from .chapter.page_analysis import PageAnalysis
 
 def recoverable_structure(error: Exception) -> bool:
     """Do not convert user decisions, storage faults, or interruption into images."""
-    if isinstance(error, ChapterTocMismatch):
-        return False  # Directory errors have a bounded structural recovery path.
+    if isinstance(error, (ChapterTocMismatch, FurnitureValidationError)):
+        return False  # A derived-directory inconsistency must not discard source pages.
     cause: BaseException | None = error
     seen: set[int] = set()
     while cause is not None and id(cause) not in seen:
@@ -101,7 +103,7 @@ def affected_pages(targets: set[int], analyses: Iterable[PageAnalysis]) -> set[i
     return affected
 
 
-def source_dependencies(path: Path, indexes: list[int], targets: set[int]) -> set[int]:
+def source_dependencies(path: Path, indexes: list[int], targets: set[int], includes_footnotes: bool = True) -> set[int]:
     """Conservative page links when no valid analysis graph is available.
 
     Inspect one raw page at a time. This does not restore damaged analysis or
@@ -149,7 +151,7 @@ def source_dependencies(path: Path, indexes: list[int], targets: set[int]) -> se
             # Empty pages, headings and display formulas close the text run.
             previous_text_page = None
             anchors.clear()
-        if previous_page_index is not None and previous_had_footnotes and page.footnotes_layouts:
+        if includes_footnotes and previous_page_index is not None and previous_had_footnotes and page.footnotes_layouts:
             links.append({previous_page_index, page.index})
         previous_page_index = page.index
         previous_had_footnotes = bool(page.footnotes_layouts)
@@ -168,7 +170,7 @@ class RecoveredChapters:
     toc: "TocInfo"
 
 
-async def recover_chapters(draft, ocr, error: Exception, directory: Path, *, analyses=(), aborted):
+async def recover_chapters(draft, ocr, error: Exception, directory: Path, *, analyses=(), adopted_database=None, aborted):
     """Prepare replacement chapters; disk/publication errors are outside this boundary.
 
     Each source run is tried at most once. Unknown failures conservatively
@@ -176,6 +178,7 @@ async def recover_chapters(draft, ocr, error: Exception, directory: Path, *, ana
     """
     if not recoverable_structure(error):
         raise error
+    includes_footnotes = getattr(draft, 'includes_footnotes', True)
     indexes = sorted(int(path.stem[5:]) for path in draft.pages_path.glob('page_*.xml') if path.stem[5:].isdigit())
     content_indexes = set(indexes) - set(draft.toc.page_indexes)
     if not content_indexes:
@@ -186,11 +189,27 @@ async def recover_chapters(draft, ocr, error: Exception, directory: Path, *, ana
     analyses = list(analyses)
     try:
         affected = (affected_pages(targets, analyses) if analyses else await IO_DOMAIN.run(
-            source_dependencies, draft.pages_path, [index for index in indexes if index in content_indexes], targets)) & content_indexes
+            source_dependencies, draft.pages_path, [index for index in indexes if index in content_indexes], targets, includes_footnotes)) & content_indexes
     except Exception as scope_error:
         if not recoverable_structure(scope_error):
             raise
         affected = set(content_indexes)  # The scope probe is optional, never another recovery prerequisite.
+    if adopted_database is not None and adopted_database.exists():
+        def expand_saved():
+            values = set(affected)
+            with closing(sqlite3.connect(adopted_database)) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='edges'").fetchone():
+                    return values
+                frontier = list(values)
+                while frontier:
+                    index = frontier.pop()
+                    for left, right in db.execute('SELECT left_page,right_page FROM edges WHERE left_page=? OR right_page=?', (index, index)):
+                        for linked in (left, right):
+                            if linked in content_indexes and linked not in values:
+                                values.add(linked)
+                                frontier.append(linked)
+            return values
+        affected = await IO_DOMAIN.run(expand_saved)
     prepared = directory / 'chapters'
     prepared.mkdir(parents=True)
     degraded = set()
@@ -255,8 +274,29 @@ async def recover_chapters(draft, ocr, error: Exception, directory: Path, *, ana
         for index in run:
             await IO_DOMAIN.run(shutil.copyfile, draft.pages_path / f'page_{index}.xml', path / f'page_{index}.xml')
         records = DiskStream(path / 'records')
-        def collect(path=path, records=records):
-            for chapter in _generate_chapters(path, draft.toc):
+        def collect(path=path, records=records, run=run):
+            if adopted_database is not None and adopted_database.exists():
+                from .chapter.assembly import PageAssembly
+                from .chapter.primary import PrimaryPages
+                from .chapter.stream import chapters_from_disk
+                from ..pdf import decode
+                from copy import deepcopy
+                spool = path / 'adopted.sqlite'
+                assembly = PageAssembly(spool)
+                primary = PrimaryPages(includes_footnotes)
+                with closing(sqlite3.connect(adopted_database)) as db:
+                    for index in run:
+                        raw = decode(read_xml(path / f'page_{index}.xml'))
+                        initial = primary.append(raw)
+                        row = db.execute('SELECT value FROM adopted WHERE page=?', (index,)).fetchone()
+                        page = pickle.loads(row[0]) if row else deepcopy(initial)
+                        assembly.append(page)
+                assembly.finish()
+                chapters = chapters_from_disk(spool, TocInfo([], []), chunk_size=128)
+            else:
+                chapters = _generate_chapters(path, TocInfo([], draft.toc.page_indexes), chunk_size=128,
+                                              includes_footnotes=includes_footnotes)
+            for chapter in chapters:
                 records.append(chapter)
             records.close()
         try:
@@ -266,25 +306,18 @@ async def recover_chapters(draft, ocr, error: Exception, directory: Path, *, ana
                 raise
             await degrade(set(run), next_error)
         else:
-            # Keep original TOC chapter identities for the surviving run.
+            # Final chapter identities are assigned after all runs are adopted.
             fragments[run[0]] = records
-    current = Chapter(None, -1, [])
+    sequence = 0
     for index in indexes:
         records = fragments.get(index)
         if records is None:
             continue
         async for part in worker_iter(records.read()):
             check_cancelled()
-            if part.id is not None and part.id != current.id:
-                await IO_DOMAIN.run(save_xml, encode(current), prepared / f'chapter_{current.id if current.id is not None else "head"}.xml')
-                current = part
-            else:
-                current.flow_items.extend(part.flow_items)
-                current.definitions.extend(part.definitions)
-    await IO_DOMAIN.run(save_xml, encode(current), prepared / f'chapter_{current.id if current.id is not None else "head"}.xml')
+            await IO_DOMAIN.run(save_xml, encode(part), prepared / f'chapter_{sequence}.xml')
+            sequence += 1
     ocr_failed = {index for index in content_indexes if (draft.pages_path / f'page_{index}.failed').exists()}
     if content_indexes and not (content_indexes - degraded - ocr_failed):
         raise NoUsableOCRPagesError(tuple(sorted(degraded | ocr_failed)))
-    toc = await IO_DOMAIN.run(retained_toc, draft.toc, await IO_DOMAIN.run(chapter_ids, prepared),
-                              removed_pages=degraded)
-    return RecoveredChapters(prepared, toc)
+    return RecoveredChapters(prepared, TocInfo([], draft.toc.page_indexes))

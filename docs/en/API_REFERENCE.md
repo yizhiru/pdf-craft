@@ -248,7 +248,7 @@ extraction; they do not fall back to an analysis/OCR directory.
 | `page_indexes` | `None` | A container of one-based page numbers to process. |
 | `ocr_size` | `"gundam"` | OCR preset; valid values depend on the backend. |
 | `dpi` | `None` | Page-rendering DPI; the underlying default is used when omitted. |
-| `max_page_image_file_size` | `None` | Maximum rendered-image size per page. |
+| `max_page_image_file_size` | `None` | Positive byte limit for encoded page PNGs, including vendor request images. |
 | `max_ocr_tokens` | `None` | Cumulative OCR input-plus-output token budget. |
 | `max_ocr_output_tokens` | `None` | Cumulative OCR output-token budget. |
 | `includes_cover` | `False` | Retain a recognized cover image. |
@@ -258,20 +258,29 @@ extraction; they do not fall back to an analysis/OCR directory.
 | `generate_plot` | `False` | Generate plot diagnostics in the analysis workspace (not in `.pcex`). |
 | `toc_assumed` | `False` | Treat the document as already having usable TOC information. |
 | `toc_llm` | `None` | LLM used when TOC analysis is needed. |
-| `footnotes` | `None` | `None` disables footnotes; `FootnoteOptions()` uses the traditional algorithm; adding `FootnoteRefinement` enables JEV and LLM refinement. |
+| `footnotes` | `False` | Enable footnote extraction, including the extra OCR pass where supported. |
+| `refinement` | `None` | Optional `Refinement` with both JEV and LLM plus explicit executors; independent of `footnotes`. |
 | `aborted` | a callback returning `False` | A callback checked during processing to request cancellation. |
 | `on_extraction_event` | `None` | Receives unified `ProgressEvent` extraction updates; see [progress](TRANSLATION_PROGRESS.md). |
 | `on_body` / `on_footnote` | `None` | Receive independent PCEX XML snapshots during extraction. |
 | `on_metadata` | `None` | Receives one finalized `MetadataContent`, including an empty view when appropriate. |
 | `context` | `None` | Caller-owned `ExtractionContext` for page geometry and active resource reads. |
 
-Footnote extraction has an optional refinement tier with explicit credentials:
+With `max_page_image_file_size`, the requested DPI is tried first. Only an
+actually oversized PNG triggers a lower DPI and another encoding, with at most
+five generations per image (including the first). Each adjustment uses the
+measured byte size; images already within the limit keep their requested DPI.
+The final vendor request image is checked before URL resolution/upload, including
+the optional footnote pass. If the limit cannot be met, the operation reports a
+failure through the existing error policy rather than sending the oversized PNG.
+`None` disables the byte limit. No provider-specific byte limit is assumed.
+
+Page refinement is independent of footnote extraction and uses explicit credentials:
 
 ```python
 from pdf_craft import (
     ExtractionOptions,
-    FootnoteOptions,
-    FootnoteRefinement,
+    Refinement,
     JEV,
     LLM,
     ConcurrentExecutor,
@@ -281,22 +290,68 @@ from pdf_craft import (
 executor = ConcurrentExecutor(FixedCapacity(4))
 
 options = ExtractionOptions(
-    footnotes=FootnoteOptions(
-        refinement=FootnoteRefinement(
-            jev=JEV(key="...", model="jev-latest"),
-            llm=LLM("...", "https://example.com/v1", "model", "o200k_base"),
-            executor=executor,
-        ),
+    footnotes=True,
+    refinement=Refinement(
+        jev=JEV(key="...", model="jev-latest"),
+        llm=LLM("...", "https://example.com/v1", "model", "o200k_base"),
+        executor=executor,
     ),
 )
 ```
 
-OCR and traditional footnote resolution still run first. JEV only selects pages for the LLM;
-the repaired page must pass the deterministic schema and integrity checks before chapter
-`FlowItem` assembly continues. Use `FootnoteOptions()` without `refinement` for the
-algorithm-only tier. Use `jev_executor` and `llm_executor` instead of the common `executor`
+Initial page inputs feed independent JEV → optional LLM jobs before whole-book OCR ends.
+The LLM sees only the target JEV score and immutable initial neighbor content, never neighbor
+scores or repairs. Validated page results enter ordered incremental paragraph assembly;
+closed content is delivered before final TOC organization or packaging. See the
+[design rationale (Chinese)](../design/pdf-extraction-streaming.md). Use `refinement=None` for algorithm-only analysis, with or without footnotes. Use `jev_executor` and `llm_executor` instead of the common `executor`
 when those services have separate provider quotas. AI refinement requires explicit executors;
 there is no per-service numeric concurrency fallback.
+
+
+`footnotes` and `refinement` are independent. Set `footnotes=False` in the example
+above to refine body paragraphs without extracting footnotes. Both modes share
+the same bounded streaming page pipeline. Disabled footnotes never add a footnote
+OCR pass, create citations/references, or emit footnote content. With refinement,
+first-pass OCR and cached footnote layouts remain visible as candidates, excluded
+from output by default. JEV can identify misclassification and LLM repair can
+restore a wrongly classified body block as a paragraph, or mark a clearly
+identified whole footnote block in the body as ignored. Page-bottom placement,
+small type, or a leading number alone never justifies dropping body text; a block
+mixing body and notes stays a paragraph. Raw evidence and source identity are
+preserved. Without refinement, OCR footnote classifications remain excluded;
+review acceptance or permitted repair fallback does not guess candidate recovery.
+Old caches that already discarded the text cannot be repaired: OCR again using
+a fresh analysis directory. `Refinement()` without both providers is invalid; JEV-only and LLM-only
+configurations are not supported. Existing nested `FootnoteOptions` /
+`FootnoteRefinement` configurations must migrate to `footnotes: bool` and the
+separate `refinement=Refinement(...)` argument; no compatibility alias is provided.
+
+| footnotes | refinement | Processing |
+| --- | --- | --- |
+| False | None | Ordinary OCR and algorithmic analysis |
+| True | None | Footnote OCR and algorithmic analysis |
+| False | Refinement(...) | Ordinary OCR, JEV, and LLM repair only when needed |
+| True | Refinement(...) | Footnote OCR, JEV, and LLM repair only when needed |
+
+Page refinement uses internal, mode-specific decisions; `Refinement` has no
+`risk_threshold` parameter. With footnotes disabled, JEV checks incoming paragraph
+edges and ownership in batches of at most four named questions. Every requested
+score must be available before the page decision is adopted. With footnotes
+enabled, the dedicated page rubric also checks citation/reference relationships.
+Scores are not calibrated error probabilities and do not impose a refinement quota.
+See the [structural-review scope and limits](../design/jev-structural-review.md).
+
+Migration: remove `risk_threshold` from existing configuration. Parameters after
+`jev` and `llm`, including `max_output_tokens`, are keyword-only. For example:
+
+```python
+refinement = Refinement(jev, llm, executor=executor, max_output_tokens=16000)
+```
+
+Each page's question batches share the supplied JEV executor and do not wait for
+other pages. Failed or incomplete review follows the analysis error policy;
+missing scores never count as a passing page. Unnumbered notes remain in scope,
+and unresolved initial aliases are not immutable cross-page definitions.
 
 Book-metadata extraction is deliberately opt-in. When enabled, PDF Craft lets a dedicated LLM
 read the first three raw OCR pages and request further front pages in batches, up to twelve pages.
@@ -411,6 +466,7 @@ LLM(
     retry_interval_seconds=6.0,
     cache_path=None,
     log_dir_path=None,
+    failure_log_path=None,       # keyword-only; exhausted repair-loop evidence
     total_timeout=360.0,
     cleanup_timeout=5.0,
 )
@@ -543,7 +599,7 @@ pipeline = PDFTranslationPipeline(patcher=patcher)
 
 `render_inline_formulas=True` is the default. Chapter XML preserves inline formulas so they remain in the translation context without replacing their source formula. When Matplotlib and local TeX are available, the patcher writes them as vector PDF content; otherwise (or if an individual formula fails) it falls back to readable plain text without failing the document. Set the option to `False` to select that plain-text behavior explicitly. Vector fragments carry a plain-text PDF `/ActualText` semantic replacement, but pdf-craft does not construct a complete tagged PDF and does not guarantee reader-specific copy order relative to surrounding text. Qt keeps its native language behavior for ordinary text; only a vector formula and its immediately following visible spacing form an unbreakable atom.
 
-The patcher merges two independent overlays over a Ghostscript-compiled, fontless visual base of each source page's non-Annotation content: a local-background RGB rectangle erasure layer and a Qt-generated PDF text layer. `EraseOptions(padding=2)` expands each source box in its OCR-pixel coordinates before sampling and painting it. The supplied `PDFHandler` (or the default Poppler handler) renders original pages only for color sampling; it is never used as an output page image. The visual base preserves the appearance without leaving ordinary source or hidden OCR text selectable, searchable, or extractable. The source `/Annots` array is reattached above translation, so links, highlights, notes, forms, and other PDF Annotations remain independently interactive. The erasure is visual only and deliberately does not restore texture, rules, formulae, or artwork. Qt/PySide6, Ghostscript, Poppler for default background sampling, and the required fonts must be available on the machine producing the PDF.
+The default patcher preserves source fonts and graphics. Before drawing the background masks and Qt translation, it deletes each source character whose bounding box overlaps or touches a padded erase rectangle, including invisible OCR text. Characters outside those masks remain selectable. Shared Forms are edited per invocation. Text used as a clipping path raises a composition error when hit, because removing it would change graphics. Visual Stamps are flattened; interactive annotations are restored above the translation. Ghostscript is only needed when explicitly selecting the legacy outline compiler.
 
 `PDFTranslationPipeline.patch()` and `PDFPatcher.patch()` are async methods. Custom `pdf_handler` providers implement `AsyncPDFHandler`; custom visual compilers implement `async def compile(source_path, target_path)`.
 
@@ -618,3 +674,10 @@ ordering, lifetime and publication semantics.
 
 
 See [error handling](ERROR_HANDLING.md) for strict defaults, source locations and task-wide all-fallback protection.
+
+Content and progress advance independently. PAGE completion differs from publication; PDF layout waits only for each page's direct inputs. See [streaming semantics](STREAMING.md).
+
+
+Provider attempt observations are available through constructor-level `on_request`; see [request observations](REQUEST_OBSERVATIONS.md).
+
+Request observations include a process-local `call_id` shared by retries of the same call; see [request observations](REQUEST_OBSERVATIONS.md).

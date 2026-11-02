@@ -1,11 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Literal
 from xml.etree.ElementTree import Element
 
 from PIL.Image import Image
 
-from ..common import indent
+from ..common import indent, safe_text
 
 DeepSeekOCRSize = Literal["tiny", "small", "base", "large", "gundam"]
 
@@ -27,6 +27,9 @@ class PageLayout:
     text: str
     order: int
     hash: str | None
+    first_line_inset: float | None = None
+    vertical_columns: bool = False
+    number_ink_bbox: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -39,6 +42,14 @@ class PDFDocumentMetadata:
     editors: list[str]
     translators: list[str]
     modified: datetime
+
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if isinstance(value, str):
+                setattr(self, field.name, safe_text(value))
+            elif isinstance(value, list):
+                setattr(self, field.name, [safe_text(item) for item in value])
 
 
 def decode(element: Element) -> Page:
@@ -100,12 +111,24 @@ def _decode_layout(element: Element, order: int) -> PageLayout:
     det = (det_list[0], det_list[1], det_list[2], det_list[3])
     text = element.text.strip() if element.text else ""
     hash_value = element.get("hash")
+    inset = element.get("first_line_inset")
+    observation = element.get("number_ink_bbox")
+    number_box = None
+    if observation is not None:
+        values = list(map(int, observation.split(',')))
+        if (len(values) != 4 or not det[0] <= values[0] < values[2] <= det[2]
+                or not det[1] <= values[1] < values[3] <= det[3]):
+            raise ValueError("number_ink_bbox must be inside its original OCR rectangle")
+        number_box = (values[0], values[1], values[2], values[3])
     return PageLayout(
         ref=ref,
         det=det,
         text=text,
         order=order,
         hash=hash_value,
+        first_line_inset=float(inset) if inset is not None else None,
+        vertical_columns=element.get("vertical_columns") == "true",
+        number_ink_bbox=number_box,
     )
 
 
@@ -115,5 +138,11 @@ def _encode_layout(layout: PageLayout) -> Element:
     layout_element.set("det", ",".join(map(str, layout.det)))
     if layout.hash is not None:
         layout_element.set("hash", layout.hash)
+    if layout.first_line_inset is not None:
+        layout_element.set("first_line_inset", str(layout.first_line_inset))
+    if layout.vertical_columns:
+        layout_element.set("vertical_columns", "true")
+    if layout.number_ink_bbox is not None:
+        layout_element.set("number_ink_bbox", ",".join(map(str, layout.number_ink_bbox)))
     layout_element.text = layout.text
     return layout_element

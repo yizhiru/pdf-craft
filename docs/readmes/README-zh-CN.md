@@ -128,7 +128,7 @@ craft.convert_pdf_to_epub("input.pdf", "output.epub")
 
 **翻译书籍。** 可以在 PDF 转换为 Markdown 或 EPUB 时传入 `XMLTranslator`，也可以直接翻译已有 EPUB。翻译需要独立的文本 LLM 调用；OCR 服务负责页面识别，两者使用各自的配置。已有 EPUB 的翻译支持仅保留译文，或追加译文以便双语阅读。
 
-**生成译文 PDF。** 如果你需要 PDF 输出，可以先提取内容，再将翻译后的文字写回原始页面。此流程还需要 Ghostscript 和可用的本机字体；排版效果需要结合原稿与译文检查。
+**生成译文 PDF。** 如果你需要 PDF 输出，可以先提取内容，再将翻译后的文字写回原始页面。此流程还需要 可用的本机字体；排版效果需要结合原稿与译文检查。
 
 **一次提取，多次使用。** 将提取结果保存为 `.pcex` 文件，可以在后续渲染、翻译或跨机器处理时复用：
 
@@ -171,6 +171,7 @@ python -m pip install "pdf-craft[local]"
 | 转换 PDF、生成 EPUB、翻译并写回 PDF | [PDF 转换与翻译](../zh-CN/PDF_TRANSLATION.md) |
 | 翻译已有 EPUB，设置双语输出 | [EPUB 翻译指南](../zh-CN/EPUB_TRANSLATION.md) |
 | 提前展示内容，获取来源页与坐标 | [增量回调指南](../zh-CN/STREAMING.md) |
+| 理解流式提取的产品目标与工程取舍 | [PDF → PCEX 设计文章](../design/pdf-extraction-streaming.md) |
 | 查询参数、类型和调用方式 | [API 参考](../zh-CN/API_REFERENCE.md) |
 | 存储或交换提取结果 | [`.pcex` 格式参考](../zh-CN/PCEX_FORMAT.md) |
 | 解决安装、识别与输出问题 | [故障排查](../zh-CN/TROUBLESHOOTING.md) |

@@ -51,6 +51,10 @@ mixed text、`inline_expr`、脚注引用和允许的 HTML 包装元素。图片
 可选 64 位小写十六进制 `asset_hash` 与 `title`、`content`、`caption`；`asset_hash` 对应
 `assets/<hash>.png`。`display-formula` 是阅读流边界，不是 anchored asset。
 
+`fragment` 与 asset 的 `title`/`content`/`caption` 内部（包括嵌套 HTML）是有语义的
+mixed content。写入时不得在其中添加排版缩进：相邻行内节点之间没有隐含分隔符，
+已有的纯空白 text/tail 也必须原样保留。只有外层结构节点可以缩进。
+
 ### Anchored asset 的重排渲染
 
 嵌在 `<text>` 内的 asset 记录的是它在一个作者逻辑自然段中的阅读位置，并不要求渲染器复刻
@@ -195,6 +199,16 @@ translations = craft.list_translations(translated)
 
 保存的翻译版本只包含纯译文。Markdown 和 EPUB 渲染通过 `RenderMode` 选择仅 source、译文替换或双语输出；替换与双语模式可指定 translation ID，省略时稳定选择 index 中的第一个版本。PDF 写回可显式选择 translation ID，并应用其 narrative、metadata 与 furniture coverage；anchored 字段缺少字段级 PDF 坐标，只供可重排输出使用。
 
+### 页面 furniture section 身份
+
+新提取的 `furnitures.xml` 为每页 `<section>` 分配从 1 开始的正十进制 `id`，
+身份是 `(page_index, id)`，`det` 只描述位置。不同 section 可以具有完全相同的框。
+翻译、页快照和 PDF 回填均保留此编号，不重新编号。Furniture coverage 保存
+`page_index`、`section_id`、`det`、`state`；坐标仍须与目标 section 一致，但不参与身份判定。
+
+旧归档中没有 `id` 的 section，以及没有 `section_id` 的 coverage，继续按原来的
+`(page_index, det)` 读取，不静默迁移或重新编号。旧格式内存在歧义的重复身份仍然拒绝。
+
 ### `translations/` 的 identity 与隔离
 
 `translations/index.json` 必须且只能包含一个 `translations` 数组。每项必须且只能包含 `id`、
@@ -205,7 +219,7 @@ ASCII 字母、数字、下划线或连字符；它在当前文件中唯一，�
 fragment 的 `(page_index, source_order)`、自然段首 fragment identity、chapter scope 内 reference 的
 `(page_index, order)`，以及图片/表格 asset 的 flow slot。译文可以改变文字，但不能改变这些 identity、
 页面几何或 asset 结构。图片/表格字段只有在 anchored coverage 标记为 `translated` 的 slot 中才可变化。`coverage.xml` 复用现有 coverage schema，且只能引用 source identity。narrative 即使没有条目也保留对应节点；可选的 anchored 和 furniture 没有 coverage 时不生成节点。
-可选 furniture 译文保留 `(pattern_id, position_id)` 和 `(page_index, det)` identity。`metadata.json` 是
+可选 furniture 译文保留 `(pattern_id, position_id)` 和 `(page_index, section_id)` identity。`metadata.json` 是
 按字段名覆盖的 overlay，不增加人工节点 ID；其中 `language` 必须等于 index 中的目标语言。
 
 `translate_extraction()` 会把嵌在 `<text>` 内的图片/表格 asset 视为不透明、自闭合的 anchor：它们的 title、content、caption
@@ -224,7 +238,7 @@ fragment 的 `(page_index, source_order)`、自然段首 fragment identity、cha
 
 ```json
 {
-  "format_version": 4,
+  "format_version": 5,
   "producer": {
     "name": "pdf-craft",
     "version": "2.0.0"
@@ -253,12 +267,12 @@ fragment 的 `(page_index, source_order)`、自然段首 fragment identity、cha
 
 | 字段 | 类型 | 必需 | 含义与约束 |
 | --- | --- | --- | --- |
-| `format_version` | integer | 是 | 规范值为 `4`；读取器同时接受旧的 v1/v2/v3 归档。 |
+| `format_version` | integer | 是 | 规范值为 `5`；旧 v1–v4 在业务使用前通过 migration 规范化。 |
 | `producer` | object | 是 | 创建归档的软件标识；必须且只能含 `name`、`version` |
 | `created_at` | string 或 null | 否 | 归档创建时间；字符串须为可解析的 ISO 8601 时间 |
 | `document` | object | 是 | 文档级元数据；必须且只能含下一节的字段 |
 
-规范值 `format_version` 是 JSON 数字 `4`。读取器保留 v1/v2/v3 兼容性，未知版本会被拒绝。
+规范值 `format_version` 是 JSON 数字 `5`。输入边界在私有副本上校验并迁移旧 v1–v4，再交给翻译和渲染；未知版本会被拒绝。
 
 pdf-craft 自身写出时，`producer.name` 固定为 `pdf-craft`，`producer.version` 是已安装的 pdf-craft 包版本；无法取得安装版本时为 `unknown`。当前校验器允许其他生产者，但 `name` 和 `version` 都必须是非空字符串。
 
@@ -565,7 +579,7 @@ pdf-craft 从 OCR Markdown 生成这些节点时，会按 GFM 风格白名单过
 
 ID 格式严格为 `<page_index>-<order>`，两段都必须是整数。这里的 `order` 是 pdf-craft 在该页抽取脚注时从 `1` 起分配的引用序号，不是 fragment 的 0-based `source_order`。
 
-每个 v3 引用定义必须恰好包含一个带文本的 `<mark>` 和一个 `<flow>`。mark 保存文本中原本出现的脚注标记，例如 `①` 或 `*`；其 flow 与 chapter 一样使用 `<text>`、`<display-formula>`、`<standalone-asset>` 节点。引用 fragment 保留自己的 `page_index`、`source_order` 和 `bbox`。
+每个 v3 引用定义必须恰好包含一个 `<mark>` 和一个 `<flow>`。mark 保存文本中原本出现的脚注标记，例如 `①` 或 `*`；当 OCR 已确认注释但未识别出印刷标记时，`<mark/>` 表示明确的无标记定义，不能虚构字符。其 flow 与 chapter 一样使用 `<text>`、`<display-formula>`、`<standalone-asset>` 节点。引用 fragment 保留自己的 `page_index`、`source_order` 和 `bbox`。
 
 chapter/reference flow 内容中的每个 `<ref>` 必须能在同章解析到定义，否则章节无效。引用定义内部不能再嵌套另一个脚注 `<ref>`。规范编码器只输出 chapter flow 实际引用到的定义，按 `(page_index, order)` 排序，并在 Markdown/EPUB 中将它们统一重新编号。
 
@@ -695,6 +709,12 @@ craft.patch_pdf_with_extraction(
 
 ## 版本兼容
 
-当前格式版本为 `4`。读取器接受规范的 v4 归档和旧的 `format_version: 1`、`2`、`3` 归档，但会拒绝未知版本。v1/v2 章节在导出时规范化为 v3 flow；v3 归档升级时不会被误认为已经包含 translation layer。
+当前格式版本为 `5`。旧 v1–v4 在输入物化副本上校验并迁移，源章节与已有译文层同步转换；之后翻译、渲染和导出只处理当前格式，原始归档不修改。未知版本拒绝。
 
 应用程序若只需要后续渲染或翻译，也应通过 Craft 门面打开归档并执行版本和完整性检查，不要仅凭 ZIP 可解压就认定包可用。
+
+### v5 图片说明与 Migration
+
+图片 title/caption 是展示和独立翻译字段；image.content 是不展示、不翻译的源数据，缺少 title/caption 时也不回退。新提取直接写 caption。表格与公式 content 语义不变。
+
+旧 v1–v4 归档在输入边界迁移到 v5：没有显式 title/caption 的旧图片 content 移到 caption，源章节与对应译文层同步移动；已有显式字段时不合并 content。迁移保留身份、coverage、公式与混合内容，不修改原始文件，导出始终写 v5。历史判断只存在于 migration；业务不探测版本或猜测字段，也不分类图片像素。

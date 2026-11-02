@@ -24,6 +24,7 @@ from pdf_craft.extractor.chapter.chapter import (
 )
 from pdf_craft.pdf.furniture import extract_furnitures
 from pdf_craft.runtime import run_subprocess, run_subprocess_sync
+from pdf_craft.pipeline.pdf.visual_base import GhostscriptVisualBaseCompiler
 from tests.extraction_helpers import make_extraction
 
 
@@ -175,7 +176,12 @@ class TestSubprocessLifecycle(unittest.IsolatedAsyncioTestCase):
                     '{"1": [100, 100]}', encoding="utf-8",
                 )
                 pid_path = root / "pid"
-                with _tool_environment(root, pid_path, mode):
+                # This fake tool exercises pdftotext process ownership, not a
+                # real PDF's visibility. That second Poppler read is covered
+                # separately by real visible/hidden text fixtures.
+                with _tool_environment(root, pid_path, mode), patch(
+                    'pdf_craft.pdf.furniture._visible_text_boxes', return_value={1: [(0, 0, 1, 1)]},
+                ):
                     result = await asyncio.to_thread(
                         extract_furnitures, root / "source.pdf", ocr,
                     )
@@ -206,6 +212,7 @@ class TestSubprocessLifecycle(unittest.IsolatedAsyncioTestCase):
             await _assert_processes_dead(self, pids)
 
     @unittest.skipIf(os.name == "nt", "executable PATH fixture is POSIX-only")
+    @patch("pdf_craft.pipeline.pdf.patcher.OriginalVisualBaseCompiler", GhostscriptVisualBaseCompiler)
     async def test_qt_patch_success_and_failure_reap_ghostscript(self):
         for mode in ("success", "fail"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
@@ -228,6 +235,7 @@ class TestSubprocessLifecycle(unittest.IsolatedAsyncioTestCase):
                 await _assert_processes_dead(self, pids)
 
     @unittest.skipIf(os.name == "nt", "executable PATH fixture is POSIX-only")
+    @patch("pdf_craft.pipeline.pdf.patcher.OriginalVisualBaseCompiler", GhostscriptVisualBaseCompiler)
     async def test_qt_patch_cancellation_reaps_ghostscript_process_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

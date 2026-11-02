@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL.Image import Image
 
-from ..common import ASSET_TAGS, AssetHub, remove_surrogates
+from ..common import ASSET_TAGS, AssetHub, safe_text
 from ..error import OCRBillingError, OCRError
 from ..policies import ErrorCallbackError
 from ..metering import AbortedCheck, check_aborted
@@ -19,6 +19,7 @@ from ..ocr_config import (
 )
 from .ngrams import has_repetitive_ngrams
 from .types import DeepSeekOCRSize, Page, PageLayout
+from .line_geometry import first_line_inset, has_vertical_columns, number_ink_bbox
 
 _LAYOUT_KIND_TO_REF = {
     "text": "text",
@@ -292,10 +293,14 @@ class PageExtractorNode:
 
         body_layouts: list[PageLayout] = []
         footnotes_layouts: list[PageLayout] = []
+        number_image = None
         for step_index, (image, page_result) in enumerate(results, start=1):
+            if step_index == 1:
+                number_image = image
             for page_layout, is_footnote in self._iter_page_layouts(
                 image=image,
                 structured=page_result.structured,
+                number_image=number_image,
                 asset_hub=asset_hub,
                 stage_index=step_index,
                 includes_footnotes=includes_footnotes,
@@ -335,17 +340,24 @@ class PageExtractorNode:
         asset_hub: AssetHub,
         stage_index: int,
         includes_footnotes: bool,
+        number_image: Image | None = None,
     ):
         if structured is None:
             return
 
+        obstructions = [block.det for block in structured.blocks
+                        if _LAYOUT_KIND_TO_REF.get(str(block.kind.value)) in ASSET_TAGS]
         for block in structured.blocks:
             kind = str(block.kind.value)
             ref = _LAYOUT_KIND_TO_REF.get(kind, "unknown")
             if ref == "unknown":
                 continue
             is_footnote = kind == "footnote"
-            if is_footnote and not includes_footnotes:
+            # Keep first-pass evidence even when footnote output is disabled:
+            # page refinement may recover text misclassified by the OCR model.
+            # Analysis, rather than this irreversible decoding step, selects
+            # which capabilities are enabled. This does not request stage two.
+            if is_footnote and not includes_footnotes and stage_index != 1:
                 continue
 
             text = self._normalize_block_text(block)
@@ -378,6 +390,15 @@ class PageExtractorNode:
                 text=text,
                 hash=asset_hash,
                 order=0,
+                first_line_inset=(first_line_inset(image, det, obstructions)
+                                  if stage_index == 1 and ref == "text" and not is_footnote
+                                  and "<" not in text else None),
+                number_ink_bbox=(number_ink_bbox(number_image, det, text)
+                                 if ref == "text" and number_image is not None
+                                 and number_image.size == image.size else None),
+                vertical_columns=(has_vertical_columns(image, det)
+                                  if stage_index == 1 and ref == "text" and not is_footnote
+                                  and "<" not in text and "\\" not in text else False),
             ), is_footnote
 
     def _normalize_block_text(self, block) -> str:
@@ -398,7 +419,7 @@ class PageExtractorNode:
     def _normalize_text(self, text: str | None) -> str:
         if text is None:
             return ""
-        text = remove_surrogates(text)
+        text = safe_text(text)
         text = re.sub(r"\s+", " ", text)
         return text.strip()
 

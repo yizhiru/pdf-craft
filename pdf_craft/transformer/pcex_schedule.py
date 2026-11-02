@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from ..concurrency import fatal_error_boundary, settle_tasks
-from ..extractor.chapter.chapter import Reference, TextFlowItem, narrative_texts
+from ..extractor.chapter.chapter import Chapter, Reference, TextFlowItem, narrative_texts, search_references_in_chapter
 from ..runtime import IO_DOMAIN, temporary_directory
 from .._failure_sources import page_sources
 from .._policy import Completion
@@ -28,6 +28,7 @@ class PCEXSchedule:
         self.with_anchored, self.furniture, self.metadata = with_anchored, furniture, metadata
         self.changed = asyncio.Event()
         self.work_changed = asyncio.Event()
+        self.furniture_changed = asyncio.Event()
         self.scanned = False
         self.count = 0
         self.consumed = False
@@ -41,6 +42,7 @@ class PCEXSchedule:
     def wake(self):
         self.changed.set()
         self.work_changed.set()
+        self.furniture_changed.set()
         for changed in self.notifications.values():
             changed.set()
 
@@ -63,9 +65,11 @@ class PCEXSchedule:
                 self.count += 1
                 self.wake()
         finally:
-            self.scanned = True
-            self.wake()
             await self.items.aclose()
+        # EOF means successful production AND source cleanup. Failure/cancel
+        # wakes the owner through the scanner task, never through a false EOF.
+        self.scanned = True
+        self.wake()
 
     async def execute(self, job):
         from .content import _unit
@@ -110,7 +114,7 @@ class PCEXSchedule:
                       if self.notifier is not None else [])
         observers = ([delivery._task for delivery in (self.notifier.body, self.notifier.notes) if delivery is not None]
                      if self.notifier is not None else [])
-        for task in deliveries + observers:
+        for task in [scanner, *deliveries, *observers]:
             task.add_done_callback(lambda _task: self.wake())
         running = set()
         kinds = ['metadata', 'body', 'footnote', 'asset', 'furniture']
@@ -119,7 +123,8 @@ class PCEXSchedule:
                 await IO_DOMAIN.run(self.queue.add, 'metadata', None)
             while True:
                 self.work_changed.clear()
-                if scanner.done():
+                input_finished = scanner.done()
+                if input_finished:
                     scanner.result()
                 for task in deliveries + observers:
                     if task.done():
@@ -144,7 +149,12 @@ class PCEXSchedule:
                     if self.furniture is not None:
                         await IO_DOMAIN.run(self.furniture.finish)
                     self.headers_ready.set()
-                if self.scanned and not running:
+                # A take() that observed an empty queue before producer EOF
+                # cannot prove quiescence after EOF. Re-admit from a fresh read
+                # after observing successful scanner completion.
+                if not input_finished and scanner.done():
+                    continue
+                if input_finished and not running:
                     if not await IO_DOMAIN.run(self.queue.pending):
                         self.completion.check('translation')
                         if all(task.done() for task in deliveries):
@@ -198,6 +208,12 @@ class PCEXSchedule:
         value = target.definitions[0] if isinstance(source.value, Reference) else target.flow_items[0]
         if isinstance(value, Reference):
             value.mark = source.value.mark
+        elif isinstance(source.value, TextFlowItem):
+            marks = {reference.id: reference.mark for reference in search_references_in_chapter(
+                Chapter(source.chapter_id, source.level, [source.value]))}
+            for reference in search_references_in_chapter(target):
+                if reference.id in marks:
+                    reference.mark = marks[reference.id]
         return replace(source, value=value, original=source.value,
                        narrative_states={(state.chapter_id, state.page_index, state.order): state.state for state in states},
                        asset_children=frozenset(state.child_index for state in assets if state.state == 'translated')), states, assets
@@ -208,6 +224,9 @@ class PCEXSchedule:
         changed = self.notifications[channel]
         while True:
             changed.clear()
+            # Observe successful EOF BEFORE the read used to prove emptiness.
+            # If EOF arrives during the read, wake() keeps the next read live.
+            input_finished = self.scanned
             rows = await IO_DOMAIN.run(self.queue.run,
                 'SELECT id FROM items WHERE channel=? AND notified=0 ORDER BY id LIMIT 1', (channel,))
             if rows:
@@ -219,18 +238,24 @@ class PCEXSchedule:
                     await IO_DOMAIN.run(self.queue.discard, index, notified=True, observing=True)
                     self.wake()
                     continue
-            elif self.scanned:
+            elif input_finished:
                 return
             await changed.wait()
 
-    async def results(self, coverage, assets, on_completed=None):
+    async def results(self, coverage, assets, on_completed=None, *, ordered=True):
         assert self.runner is not None
         index = 0
         while True:
             self.changed.clear()
             if self.runner.done():
                 self.runner.result()
-            result = await IO_DOMAIN.run(self.queue.result, index)
+            selected = index
+            if not ordered:
+                rows = await IO_DOMAIN.run(self.queue.run,
+                    'SELECT id FROM items WHERE sealed=1 AND consumed=0 AND NOT EXISTS '
+                    '(SELECT 1 FROM jobs WHERE item=items.id AND state!="done") ORDER BY id LIMIT 1')
+                selected = rows[0][0] if rows else -1
+            result = await IO_DOMAIN.run(self.queue.result, selected)
             if result is not None:
                 item, states, asset_states = await IO_DOMAIN.run(self.combine, *result)
                 coverage.extend(states)
@@ -238,7 +263,7 @@ class PCEXSchedule:
                 if on_completed is not None:
                     await on_completed(item)
                 yield item
-                await IO_DOMAIN.run(self.queue.discard, index, observing=self.notifier is not None)
+                await IO_DOMAIN.run(self.queue.discard, selected, observing=self.notifier is not None)
                 index += 1
             elif self.runner.done() and index == self.count:
                 self.consumed = True
@@ -251,20 +276,29 @@ class PCEXSchedule:
 async def pcex_schedule(items, transformer, window, *, paths=None, root=None, with_furniture=False, **kwargs):
     """Own all producers until consumers and callbacks have settled."""
     async with temporary_directory('pdf-craft-pcex-ready-') as directory:
+        request_capacity = window
         queue = await IO_DOMAIN.run(ReadyQueue, directory / 'work.sqlite')
         furniture = await IO_DOMAIN.run(FurniturePlan, paths, root or directory, queue) if with_furniture else None
-        # PCEX's window bounds business jobs across every stream. Each job
-        # submits groups serially to the same model runtime/executor, avoiding
-        # a second window multiplying capacity inside every admitted job.
+        # Built-in translation admits a bounded lookahead of content jobs even
+        # when the caller's scheduling window is one. Provider concurrency is
+        # independently bounded by the shared LLM executor; waiting to collect
+        # a batch must never occupy that executor. Custom transformers retain
+        # their original job-window contract.
         from .narrative_xml import NarrativeXMLTransformer
         if isinstance(transformer, NarrativeXMLTransformer) and transformer.supports_stream:
+            from .xml_translator.xml_translator import XMLTranslator
+            if isinstance(transformer._translator, XMLTranslator):
+                from .request_batch import ready_window
+                window = ready_window(window)
             transformer = NarrativeXMLTransformer(transformer._translator, transformer.mode, window=1)
         schedule = PCEXSchedule(items, transformer, window, queue, furniture=furniture, **kwargs)
         from .progress import active_progress
         progress = active_progress()
         if progress is not None:
             progress.pending_streams += 1
-        runner = asyncio.create_task(schedule.run())
+        from .request_batch import request_window
+        with request_window(request_capacity):
+            runner = asyncio.create_task(schedule.run())
         schedule.runner = runner
         try:
             yield schedule

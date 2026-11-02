@@ -2,21 +2,12 @@
 
 ## PDF 目录与章节恢复
 
-目录锚点始终使用真实 PDF 页码和页内来源位置，选页不连续也不重新编号。被排除的
-印刷目录页不能同时作为正文章节锚点。一个精修标题段包含多个独立目录锚点时，仍按
-锚点建立各自章节；只有一个锚点的跨区域标题保持完整。
+先识别印刷目录页，再分析段落。传统／精修内容被采用后，才从最终标题集合分配章节锚点和 ID；
+目录与章节使用同一份已采用标题。删除、降为正文或合并标题不是目录失败，不需要为此撤回精修。
+旧派生目录直接重算，不靠保留失效 ID 来修补。既有 PCEX 的 ID 不变，这些规则只影响重新提取。
 
-精修导致目录章节无法生成时，先以 `analysis` 类别、`chapter_toc` 阶段请求
-`algorithm_result` 降级：只撤回一次精修批次，从未修改的 OCR 缓存重新生成。
-targets 指向可定位的失配锚点页，affected 包含被撤回精修的整批页面。如果原内容仍有
-无法兑现的锚点，可再经 `chapter_toc` 降级决策，从实际生成的章节重建目录：只移除
-失效目录项、提升仍存活的子项，保留全局 ID 和全部章节内容。额外章节 ID 仍报错。
-默认严格策略或拒绝降级时直接抛错，不会暗中删除页面。
-
-已经允许页面图片降级时，目录同步移除这些页面上的失效锚点，幸存章节不重新编号。
-全部主要页降级仍然失败。目录／章节不一致的诊断包含缺失及多余 ID 和已知来源页，
-不包含正文；这种错误本身不会触发整本图片降级。这些改动修复的是可能导致
-[service #229](https://github.com/oomol/pdf-craft-service/issues/229) 的路径，不代表唯一定位了生产触发条件。
+真正的结构错误仍按错误策略处理。获准的页面图片恢复先改变已采用内容，再生成目录；
+全部主要页降级仍失败。最终校验继续拒绝章节、引用和资源不一致，不会跳过校验冒充成功。
 
 ## XML 填充文本与格式槽
 
@@ -147,16 +138,13 @@ PCEX 以 coverage 的 preserved/缺失表示未翻译，并非原文充当译文
 不重复通知。部分页面保留图片后其余内容可正常交付；全部主要页因错误降级时仍会失败。
 取消、用户回调错误、不可继续的服务故障及最终文件写入失败不会被这条保底吞掉。
 
-## PDF 来源几何保护
+## PDF 来源框重叠
 
-自 2.6.1 起提供。
-
-PCEX 回填在擦除前检查文本框是否大面积覆盖无关内容，包括图片及未翻译的原文。
-冲突时以 `pdf_fill` 类别、`source_geometry` 阶段请求 `original_pdf_page` 方案。
-目标提供冲突来源 bbox；affected 包含完整跨页自然段的页面。接受后直接保留这些
-实际原 PDF 页，其余页继续处理；跳过的替换不提供虚假的译文排版预览，既有译文
-缺失通知仍可返回原文和空 lines。全部主要目标因此降级时任务仍会失败。
-拒绝方案或判断函数抛异常时，在发布输出前中止。
+来源框重叠本身不再让整页或关联自然段跳过回填。2.6.1 引入的面积比例门禁已取消，
+不再产生 `pdf_fill/source_geometry/original_pdf_page` 通知，已有可信译文继续进入
+正常排版与合成，既有排版障碍约束仍生效。擦除按来源矩形执行，因此不准确的大框仍
+可能覆盖图片或无关文字；取消门禁不等于修复这些框。实际替换校验、排版及合成失败
+仍遵循错误策略，全部主要回填目标失败时任务仍会失败。
 
 ## 从 2.5.x 升级
 
@@ -166,7 +154,7 @@ PCEX 回填在擦除前检查文本框是否大面积覆盖无关内容，包括
 | 已移除的参数或回调 | 替代方式 |
 | --- | --- |
 | `XMLTranslator(..., max_retries=N)`、`translate_epub(..., max_retries=N)` | 使用 `retry_policy=RetryPolicy(fill=max(0, N - 1))` 保持旧的总尝试次数。新默认值是额外重试 3 次，共 4 次尝试。 |
-| `FootnoteRefinement(..., max_retries=N)` | 在 Craft 实例或提取调用中传入 `retry_policy=RetryPolicy(analysis=N)`。 |
+| `FootnoteRefinement(..., max_retries=N)` | 迁移为 `Refinement(...)`，并在 Craft 实例或提取调用中传入 `retry_policy=RetryPolicy(analysis=N)`。 |
 | `JEV(..., retry_times=N)` | 使用 `RetryPolicy(analysis=N)`，与其他分析步骤共享配置。 |
 | `ExtractionOptions(ignore_pdf_errors=...)` | 在执行的 `error_policy` 中使用 `ErrorPolicy(ignore_pdf_render_errors=...)`。 |
 | `ExtractionOptions(ignore_ocr_errors=...)` | 在执行的 `error_policy` 中使用 `ErrorPolicy(ignore_ocr_errors=...)`。 |
@@ -206,3 +194,41 @@ craft = PDFCraft(
 暂时限流不消耗上述重试次数，由 executor 的 `RateLimitScope` 统一冷却与恢复。
 超过每请求累计等待预算时抛出 `RateLimitTimeoutError`，原因链保留原限流错误；最终按对应业务
 ErrorPolicy 决定是否降级。详见 [共享限流范围](API_REFERENCE.md#共享限流范围)。
+
+## 可恢复的模型格式差异
+
+XML 填充会先依据已知译文恢复无歧义的空白，再采纳结果。可修复的表面格式不应触发额外
+模型请求；有歧义的归属、文字变化及受保护空白继续校验。详见
+[LLM 验收原则与空白处理](LLM_ACCEPTANCE.md)，包含共同规则、HTML/CSS 标准及支持范围。
+
+
+`FailureError.frames` 提供可序列化的文件名、函数名和可选行号，按外层异常、cause（无 cause 时为未抑制的 context）顺序展开，遇到循环停止。不包含源码行或局部变量；文件名可能是绝对路径。
+
+Vendor OCR HTTP 失败通过 `FailureError.http_status`、`provider_code`、`provider_type`
+和 `request_id` 独立暴露机器可读原因，来自响应 JSON 的 `error.code`/`error.type`
+与响应头；缺失或类型不符时为 `None`。`image_url_unsafe` 是供应商错误码，并非库枚举。
+`exception_chain` 保留各层异常的独立栈。异常消息与 `causes` 可能包含私有输入，
+调用方写日志或分析事件前需采用适当脱敏策略。这些字段不改变降级、重试与可用性规则。
+
+
+## LLM 完整性修复耗尽的现场记录
+
+通过仅接受关键字的 `LLM(..., failure_log_path="analysis/llm-failures")`
+启用记录；默认 `None` 关闭。它独立于响应缓存和普通 `log_dir_path` 事件，
+不依赖 `analysing_path`，同步/异步 Craft 门面共用实现。仅完整性约束的修复预算
+耗尽才保留本轮现场，不记录全部成功调用。
+
+异常与 `FailureContext.error.failure_log_id` 指向
+`<failure_log_path>/<failure_log_id>/`。`summary.json` 保存阶段、模型、可获得的
+目标单元、次数、最终原因和 `complete` 标志；`attempts.jsonl` 按轮保存实际
+messages、实际生效参数、完整响应和校验反馈。`transports.jsonl` 另记底层传输
+请求/响应（包括传输重试）与可获得的供应商请求 ID。loop ID 不覆盖 `request_id`。
+
+首次或修复后成功会删除暂存；上层允许降级并最终成功时，已耗尽 loop 的目录和 ID
+仍保留，可放入诊断包。取消或普通传输失败会清理暂存，不伪装成完整性耗尽。
+日志逐轮落盘，内存只持有当前轮。传输事件在请求结束并释放供应商容量后按序写盘，
+取证写盘耗时不计入 LLM 传输总超时预算；取消会等待已开始的写盘结束再清理暂存。
+写盘故障通过 `pdf_craft.llm.failure_log`
+warning 报告，不替换原业务结果。保留记录可能 `complete=false`；发布失败时可能
+没有 ID。API Key、Authorization 值和带凭证 URL 会脱敏，但其余文档上下文仍属
+私有数据，宿主应控制访问、归档和保留期限。

@@ -29,10 +29,11 @@ from ..ocr_config import (
     DeepSeekOCR2VendorConfig, DeepSeekOCRVendorConfig, OCRConfig,
     UnlimitedOCRVendorConfig, VendorOCRConfig,
 )
-from ..runtime import IO_DOMAIN, OCR_DOMAIN, run_cancellable, temporary_directory
+from ..runtime import IO_DOMAIN, OCR_DOMAIN, ExecutionDomain, run_cancellable, temporary_directory
 from .handler import DefaultPDFHandler, PDFHandler
 from .page_extractor import Page, PageExtractorNode, PageLayout
 from .page_ref import PageRefContext
+from .png import PNGSizeError, resized_png, validate_image_limit
 from .types import DeepSeekOCRSize, PDFDocumentMetadata, encode
 from .vendor_ocr import (
     OCRImageURLResolver,
@@ -75,6 +76,7 @@ class _PreparedVendorPage:
     scale_x: float = 1.0
     scale_y: float = 1.0
     erased_rectangles: tuple[tuple[int, int, int, int], ...] = ()
+    max_image_file_size: int | None = None
 
 
 class OCR:
@@ -139,6 +141,7 @@ class OCR:
         del ocr_size
         if not self.is_vendor:
             raise RuntimeError("recognize_vendor is only available for vendor OCR")
+        validate_image_limit(max_page_image_file_size)
         geometry_path, done_path, page_pixel_sizes, is_complete = await IO_DOMAIN.run(
             self._prepare_vendor_workspace, ocr_path, plot_path,
         )
@@ -189,15 +192,39 @@ class OCR:
                                 int((time.perf_counter() - started) * 1000),
                             ))
                             continue
+                        image_path = temporary_path / f"page_{ref.page_index}.png"
                         try:
                             image = ref.render(
                                 dpi=dpi if dpi is not None else 300,
                                 max_image_file_size=max_page_image_file_size,
+                                png_path=image_path, aborted=cooperative_aborted,
                             )
-                        except PDFError as error:
+                            self._last_page_pixel_sizes[ref.page_index] = image.size
+                            request_path = image_path
+                            scale_x = 1.0
+                            scale_y = 1.0
+                            try:
+                                check_aborted(cooperative_aborted)
+                                blank_page = _blank_page_if_white(image, ref.page_index)
+                                if (blank_page is None and isinstance(self._config, UnlimitedOCRVendorConfig)
+                                        and max(image.size) > 8192):
+                                    request_path = temporary_path / f"page_{ref.page_index}_request.png"
+                                    request_size = resized_png(
+                                        image, request_path, max_page_image_file_size,
+                                        cooperative_aborted, maximum=8192,
+                                    )
+                                    scale_x = image.width / request_size[0]
+                                    scale_y = image.height / request_size[1]
+                            finally:
+                                image.close()
+                        except (PDFError, PNGSizeError) as error:
+                            if isinstance(error, PNGSizeError):
+                                cause = error
+                                error = PDFError(str(error), ref.page_index)
+                                error.__cause__ = cause
                             if not decide_sync(error_policy, error, FailureCategory.PDF_RENDER, 'page_render', 'page_placeholder',
                                     targets=(FailureLocation('page', source=str(pdf_path), page_indexes=(ref.page_index,)),)) :
-                                raise
+                                raise error
                             page = self._create_fallback_page(
                                 asset_hub, ref.page_index, None,
                             )
@@ -212,29 +239,29 @@ class OCR:
                                 error=error,
                             ))
                             continue
-                        self._last_page_pixel_sizes[ref.page_index] = image.size
-                        image_path = temporary_path / f"page_{ref.page_index}.png"
-                        image.save(image_path, format="PNG")
-                        request_path = image_path
-                        scale_x = 1.0
-                        scale_y = 1.0
-                        if isinstance(self._config, UnlimitedOCRVendorConfig):
-                            width, height = image.size
-                            maximum = max(width, height)
-                            if maximum > 8192:
-                                ratio = 8192 / maximum
-                                resized_width = max(1, round(width * ratio))
-                                resized_height = max(1, round(height * ratio))
-                                resized = image.resize((resized_width, resized_height))
-                                request_path = (
-                                    temporary_path
-                                    / f"page_{ref.page_index}_request.png"
-                                )
-                                resized.save(request_path, format="PNG")
-                                resized.close()
-                                scale_x = width / resized_width
-                                scale_y = height / resized_height
-                        image.close()
+                        if blank_page is not None:
+                            # Settle a proven empty render before either vendor
+                            # scheduling path. No synthetic provider request or
+                            # usage is generated, including for all-empty books.
+                            try:
+                                self._save_page_pixel_sizes(geometry_path)
+                                save_xml(encode(blank_page), target)
+                                failed.unlink(missing_ok=True)
+                                if cover_path and blank_page.image:
+                                    cover_path.parent.mkdir(parents=True, exist_ok=True)
+                                    blank_page.image.save(cover_path, format="PNG")
+                            finally:
+                                if blank_page.image:
+                                    blank_page.image.close()
+                            usable_pages += 1
+                            elapsed = int((time.perf_counter() - started) * 1000)
+                            prepare_callback(OCREvent(
+                                OCREventKind.RENDERED, ref.page_index, total_pages, elapsed,
+                            ))
+                            prepare_callback(OCREvent(
+                                OCREventKind.COMPLETE, ref.page_index, total_pages, elapsed,
+                            ))
+                            continue
                         prepare_callback(OCREvent(
                             OCREventKind.RENDERED, ref.page_index, total_pages,
                             int((time.perf_counter() - started) * 1000),
@@ -247,15 +274,21 @@ class OCR:
                             total_pages=total_pages,
                             scale_x=scale_x,
                             scale_y=scale_y,
+                            max_image_file_size=max_page_image_file_size,
                         ))
                 prepared_stream.close()
 
             async def produce_pages():
+                # This worker waits for loop callbacks which themselves use IO.
+                # It cannot occupy a slot in the shared pool feeding those calls.
+                domain = ExecutionDomain("page-render", 1)
                 try:
-                    await run_cancellable(IO_DOMAIN, render_pages, original_aborted=aborted)
+                    await run_cancellable(domain, render_pages, original_aborted=aborted)
                 except BaseException as error:
                     prepared_stream.close(error)
                     raise
+                finally:
+                    domain.close()
 
             render_task = asyncio.create_task(produce_pages())
 
@@ -342,6 +375,7 @@ class OCR:
             async with VendorOCRRuntime(
                 cast(VendorOCRConfig, self._config), executor,
                 image_url_resolver,
+                max_image_file_size=max_page_image_file_size,
             ) as runtime:
                 if max_tokens is not None or max_output_tokens is not None:
                     # Exact cumulative budgets settle a complete page before
@@ -463,23 +497,24 @@ class OCR:
                         Path(item.image_path.parent),
                         aborted,
                     )
-                    await page_stage(item.page_index, 3)
-                    second_response = await runtime.request(VendorOCRInput(
-                        item.page_index, second_item.request_path, aborted, 2,
-                    ), _defer_usage=True)
-                    second_result = await OCR_DOMAIN.run(
-                        _parse_vendor_response,
-                        self._config,
-                        second_item,
-                        second_response,
-                    )
+                    if not await OCR_DOMAIN.run(_white_image_path, second_item.request_path):
+                        await page_stage(item.page_index, 3)
+                        second_response = await runtime.request(VendorOCRInput(
+                            item.page_index, second_item.request_path, aborted, 2,
+                        ), _defer_usage=True)
+                        second_result = await OCR_DOMAIN.run(
+                            _parse_vendor_response,
+                            self._config,
+                            second_item,
+                            second_response,
+                        )
+                        results.append((second_item.request_path, second_result))
+                        input_tokens += second_response.input_tokens
+                        output_tokens += second_response.output_tokens
                 except (NonContinuableError, ErrorCallbackError):
                     raise
                 except Exception as error:
                     _raise_vendor_page_error(item.page_index, 2, error)
-                results.append((second_item.request_path, second_result))
-                input_tokens += second_response.input_tokens
-                output_tokens += second_response.output_tokens
             finish_stage = len(results)
             try:
                 return await OCR_DOMAIN.run(
@@ -597,9 +632,10 @@ class OCR:
                             second_item = await OCR_DOMAIN.run(
                                 _prepare_second_stage, item, parsed, root, aborted,
                             )
-                            await IO_DOMAIN.run(save_first, index, parsed, result.response)
-                            await enqueue(second_item, 2)
-                            continue
+                            if not await OCR_DOMAIN.run(_white_image_path, second_item.request_path):
+                                await IO_DOMAIN.run(save_first, index, parsed, result.response)
+                                await enqueue(second_item, 2)
+                                continue
                         results = [(item.image_path, parsed)]
                         tokens_in = result.response.input_tokens
                         tokens_out = result.response.output_tokens
@@ -643,9 +679,13 @@ class OCR:
         loaded = []
         raw_image = None
         try:
+            with PILImage.open(item.image_path) as source:
+                source_size = source.size
             for path, page_result in results:
                 with PILImage.open(path) as opened:
-                    image = opened.copy()
+                    # Stage-two detections have been mapped back to the source
+                    # geometry. Cropping/plotting must use that same geometry.
+                    image = opened.copy() if opened.size == source_size else opened.resize(source_size)
                 loaded.append((image, page_result))
             if item.page_index == 1 and loaded:
                 raw_image = loaded[0][0].copy()
@@ -682,6 +722,7 @@ class OCR:
         max_output_tokens: int | None = None,
         device_number: int | None = None,
     ) -> Generator[OCREvent, None, None]:
+        validate_image_limit(max_page_image_file_size)
         ocr_path.mkdir(parents=True, exist_ok=True)
         geometry_path = ocr_path / "page_pixel_sizes.json"
         self._last_page_pixel_sizes = self._load_page_pixel_sizes(geometry_path)
@@ -756,6 +797,7 @@ class OCR:
                             if dpi is not None
                             else 300,  # DPI=300 for scanned page
                             max_image_file_size=max_page_image_file_size,
+                            aborted=aborted,
                         )
                         image = rendered_image
                         self._last_page_pixel_sizes[ref.page_index] = rendered_image.size
@@ -768,20 +810,23 @@ class OCR:
                             output_tokens=0,
                         )
                         from ..extractor.progress import page_stage_sync
-                        page_stage_sync(ref.page_index, 1)
-                        page = self._extractor.image2page(
-                            image=image,
-                            page_index=ref.page_index,
-                            asset_hub=asset_hub,
-                            ocr_size=ocr_size,
-                            includes_footnotes=includes_footnotes,
-                            includes_raw_image=(ref.page_index == 1),
-                            plot_path=plot_path,
-                            max_tokens=remain_tokens,
-                            max_output_tokens=remain_output_tokens,
-                            device_number=device_number,
-                            aborted=aborted,
-                        )
+                        check_aborted(aborted)
+                        page = _blank_page_if_white(image, ref.page_index)
+                        if page is None:
+                            page_stage_sync(ref.page_index, 1)
+                            page = self._extractor.image2page(
+                                image=image,
+                                page_index=ref.page_index,
+                                asset_hub=asset_hub,
+                                ocr_size=ocr_size,
+                                includes_footnotes=includes_footnotes,
+                                includes_raw_image=(ref.page_index == 1),
+                                plot_path=plot_path,
+                                max_tokens=remain_tokens,
+                                max_output_tokens=remain_output_tokens,
+                                device_number=device_number,
+                                aborted=aborted,
+                            )
                     except PDFError as error:
                         if not decide_sync(error_policy, error, FailureCategory.PDF_RENDER, 'page_render', 'page_placeholder',
                                     targets=(FailureLocation('page', source=str(pdf_path), page_indexes=(ref.page_index,)),)) :
@@ -1018,26 +1063,17 @@ def _decode_vendor_response(config, item, response):
         layouts = parse_unlimited_ocr_layouts(
             response.data["parse_result"], source="unlimited-ocr-vendor",
         )
-        if item.scale_x != 1.0 or item.scale_y != 1.0:
-            for layout in layouts:
-                x1, y1, x2, y2 = layout.det
-                layout.det = (
-                    round(x1 * item.scale_x),
-                    round(y1 * item.scale_y),
-                    round(x2 * item.scale_x),
-                    round(y2 * item.scale_y),
-                )
-                if layout.polygon is not None:
-                    layout.polygon = [
-                        (
-                            round(x * item.scale_x),
-                            round(y * item.scale_y),
-                        )
-                        for x, y in layout.polygon
-                    ]
         source = "unlimited-ocr-vendor"
     else:
         raise TypeError(f"Unsupported vendor OCR config: {type(config).__name__}")
+    if item.scale_x != 1.0 or item.scale_y != 1.0:
+        for layout in layouts:
+            x1, y1, x2, y2 = layout.det
+            layout.det = (round(x1 * item.scale_x), round(y1 * item.scale_y),
+                          round(x2 * item.scale_x), round(y2 * item.scale_y))
+            if layout.polygon is not None:
+                layout.polygon = [(round(x * item.scale_x), round(y * item.scale_y))
+                                  for x, y in layout.polygon]
     if item.erased_rectangles:
         from doc_page_extractor.redacter import clip_layouts_to_unmasked_area
         layouts = clip_layouts_to_unmasked_area(layouts, item.erased_rectangles)
@@ -1072,13 +1108,17 @@ def _prepare_second_stage(
             rectangles=rectangles,
         )
         path = directory / f"page_{item.page_index}_stage_2.png"
-        redacted.save(path, format="PNG")
-        if redacted is not image:
-            redacted.close()
+        try:
+            request_size = resized_png(redacted, path, item.max_image_file_size, aborted)
+        finally:
+            if redacted is not image:
+                redacted.close()
         check_aborted(aborted)
         return replace(
             item, request_path=path,
             erased_rectangles=item.erased_rectangles + rectangles,
+            scale_x=item.scale_x * image.width / request_size[0],
+            scale_y=item.scale_y * image.height / request_size[1],
         )
     finally:
         image.close()
@@ -1091,22 +1131,11 @@ def _redact_rectangles(
     width, height = size
     y_cutted = round(height * (2 / 3))
     yield (0, 0, width, y_cutted)
-    parts: list[tuple[int, int, int]] = []
     for x1, _, x2, y2 in dets:
-        part_height = y2 - y_cutted
-        if part_height > 0:
-            parts.append((x1, x2, part_height))
-    parts.sort()
-    forbidden = -sys.maxsize
-    for index, (x1, x2, part_height) in enumerate(parts):
-        left = max(x1, forbidden)
-        right = x2
-        for next_x1, _, next_height in parts[index + 1:]:
-            if next_height > part_height:
-                right = min(right, next_x1)
-        if left < right:
-            yield (left, y_cutted, right, y_cutted + part_height)
-            forbidden = right
+        if y2 > y_cutted:
+            # Overlapping masks are intentional: painting their union preserves
+            # every recognized column without splitting away either side.
+            yield (x1, y_cutted, x2, y2)
 
 
 def _vendor_page_error(
@@ -1130,6 +1159,31 @@ def _raise_vendor_page_error(
 ) -> Never:
     operation_error = _vendor_page_error(page_index, step_index, error)
     raise operation_error from operation_error.__cause__
+
+
+def _is_white_image(image: Image) -> bool:
+    """Recognize only exact visible white, never infer blankness from sparsity.
+
+    Even one near-white pixel keeps the OCR path. Unsupported color modes and
+    non-opaque alpha are deliberately left to OCR rather than approximated.
+    """
+    if image.mode == "L":
+        return image.getextrema() == (255, 255)
+    if image.mode in ("RGB", "RGBA"):
+        return all(channel == (255, 255) for channel in image.getextrema())
+    return False
+
+
+def _white_image_path(path: Path) -> bool:
+    from PIL import Image as PILImage
+    with PILImage.open(path) as image:
+        return _is_white_image(image)
+
+
+def _blank_page_if_white(image: Image, page_index: int) -> Page | None:
+    if not _is_white_image(image):
+        return None
+    return Page(page_index, image.copy() if page_index == 1 else None, [], [], 0, 0)
 
 
 def _find_cause(

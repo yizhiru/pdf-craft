@@ -7,6 +7,7 @@ records and closed content can be consumed before those decisions are known.
 
 import pickle
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
@@ -22,35 +23,46 @@ from .generation import (
     _assemble_flow_items, _partition_chapters, _split_reference_origins,
     _replace_mark_with_reference,
 )
-from .jointer import JoinedPageProgress, Jointer, normalize_source_projection
+from .jointer import JoinedPageProgress, Jointer, normalize_source_projection, _parse_block_content
 from .mark import transform2mark
 from .reference import References
 from .source import capture_sources
+from .numeric_marks import explicit_numbers, flattened_numbers
+from .marginal_numbers import reading_notes, reading_body
 
 
-def _joined(pages: Iterable[Page], footnotes: bool, on_page=None):
+def _joined(pages: Iterable[Page], footnotes: bool, on_page=None, on_raw_page=None, *, includes_footnotes=True):
     sources = {}
 
     def layouts():
         for page in pages:
+            if on_raw_page is not None:
+                on_raw_page(page)
             if on_page is not None:
                 on_page(page.index)
             sources.clear()
             sources.update(capture_sources([page]))
-            yield page.index, page.footnotes_layouts if footnotes else page.body_layouts
+            yield page.index, reading_notes(page) if footnotes else reading_body(page, includes_footnotes=includes_footnotes)
 
     return Jointer(layouts(), sources)
 
 
-def _references_with_progress(jointer: Jointer):
+def _references_with_progress(jointer: Jointer, numeric_marks=None, flat_marks=None):
+    numeric_marks = numeric_marks if numeric_marks is not None else {}
+    flat_marks = flat_marks if flat_marks is not None else {}
     buffers = {}
     for item in jointer.execute_with_progress():
         if isinstance(item, JoinedPageProgress):
             for page in sorted(page for page in buffers if page <= item.closed_through):
-                yield References(page_index=page, items=buffers.pop(page))
+                yield References(page_index=page, items=buffers.pop(page),
+                                 numeric_marks=numeric_marks.get(page, ()), flat_marks=flat_marks.get(page, ()))
+            for page in list(numeric_marks):
+                if page <= item.closed_through:
+                    del numeric_marks[page]
+                    flat_marks.pop(page, None)
             yield item
         else:
-            for page, layout in _split_reference_origins(item):
+            for page, layout in _split_reference_origins(item, numeric_marks):
                 buffers.setdefault(page, []).append(layout)
 
 
@@ -89,7 +101,19 @@ def resolve_to_disk(
                        (page, position, pickle.dumps(item), int(unresolved)))
 
         def notes():
-            for references in _references_with_progress(_joined(read_pages(), True)):
+            numeric_marks = {}
+            flat_marks = {}
+            def observe(page):
+                explicit = set()
+                flattened = Counter()
+                for layout in page.body_layouts:
+                    content = _parse_block_content(layout.text)
+                    explicit.update(explicit_numbers(content))
+                    flattened.update(flattened_numbers(content))
+                flat_marks[page.index] = {mark for mark, count in flattened.items() if count == 1} - explicit
+                numeric_marks[page.index] = explicit | flat_marks[page.index]
+            for references in _references_with_progress(
+                    _joined(read_pages(), True, on_raw_page=observe), numeric_marks, flat_marks):
                 if isinstance(references, JoinedPageProgress):
                     yield references
                     continue
@@ -140,16 +164,17 @@ def resolve_to_disk(
                 yield pickle.loads(value)
 
         def paragraphs():
-            for item in _joined(read_pages(), False, on_page=advance_notes).execute():
+            for item in _joined(read_pages(), False, on_page=advance_notes, includes_footnotes=includes_footnotes).execute():
                 if isinstance(item, TextFlowItem):
                     for fragment in item.children:
                         if isinstance(fragment, SourceTextFragment):
                             # Without a printed mark this page need not wait for
                             # the independent definition stream to catch up.
-                            if includes_footnotes and any(
+                            if includes_footnotes and (explicit_numbers(fragment.content)
+                                or flattened_numbers(fragment.content) or any(
                                 char == "*" or transform2mark(char) is not None
                                 for part in flatten(fragment.content) if isinstance(part, str) for char in part
-                            ):
+                            )):
                                 references = get_references(fragment.page_index)
                                 if references is not None:
                                     _replace_mark_with_reference(references, fragment)
@@ -171,7 +196,7 @@ def resolve_to_disk(
         db.commit()
 
 
-def chapters_from_disk(database: Path, toc) -> Iterator[Chapter]:
+def chapters_from_disk(database: Path, toc, *, chunk_size: int | None = None) -> Iterator[Chapter]:
     """Finalize chapter boundaries with only the current chapter in memory."""
     with closing(sqlite3.connect(database)) as db:
         db.executescript("""
@@ -180,18 +205,60 @@ def chapters_from_disk(database: Path, toc) -> Iterator[Chapter]:
             UPDATE refs SET used=0;
         """)
 
+        adopted = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='adopted'").fetchone())
+
         def bodies():
             for row in db.execute("SELECT value FROM bodies ORDER BY page, position, rowid"):
-                yield pickle.loads(row[0])
+                item = pickle.loads(row[0])
+                if adopted:
+                    # Bodies may have been delivered before a continued
+                    # definition closed. Hydrate only during final assembly.
+                    for reference in search_references_in_chapter(Chapter(None, -1, [item])):
+                        found = db.execute('SELECT value FROM refs WHERE page=? AND number=?', reference.id).fetchone()
+                        if found is None:
+                            raise ValueError(f'Missing adopted reference {reference.id}')
+                        stored = pickle.loads(found[0])
+                        reference.flow_items = stored.flow_items
+                        reference.mark = stored.mark
+                    from .chapter import StandaloneAsset, DisplayFormula
+                    if isinstance(item, (StandaloneAsset, DisplayFormula)):
+                        item = item.asset
+                if adopted and isinstance(item, TextFlowItem):
+                    children = []
+                    for child in item.children:
+                        if child.page_index in toc.page_indexes:
+                            if children:
+                                yield TextFlowItem(item.role, item.level, children)
+                                children = []
+                        else:
+                            children.append(child)
+                    if children:
+                        yield TextFlowItem(item.role, item.level, children)
+                elif not adopted or item.page_index not in toc.page_indexes:
+                    yield item
 
         count = 0
-        for count, chapter in enumerate(_partition_chapters(bodies(), toc), start=1):
+        for count, chapter in enumerate(_partition_chapters(bodies(), toc, assembled=adopted, chunk_size=chunk_size), start=1):
             for reference in search_references_in_chapter(chapter):
                 db.execute("UPDATE refs SET used=1 WHERE page=? AND number=?", reference.id)
             minimum = min((child.page_index for item in chapter.flow_items
                            if isinstance(item, TextFlowItem) for child in item.children), default=None)
             db.execute("INSERT INTO assembled VALUES (?, ?, ?)",
                        (count, minimum, pickle.dumps(chapter)))
+        if chunk_size is not None:
+            for (value,) in db.execute("SELECT value FROM assembled ORDER BY id"):
+                yield pickle.loads(value)
+            definitions = []
+            for page, value in db.execute("SELECT page,value FROM refs WHERE used=0 ORDER BY page,number"):
+                if page in toc.page_indexes:
+                    continue
+                definitions.append(pickle.loads(value))
+                if len(definitions) == chunk_size:
+                    yield Chapter(None, -1, [], definitions)
+                    definitions = []
+            if definitions:
+                yield Chapter(None, -1, [], definitions)
+            return
         for page, number in db.execute("SELECT page,number FROM refs WHERE used=0 ORDER BY page,number"):
             if count == 0:
                 count = 1

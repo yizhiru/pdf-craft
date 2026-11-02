@@ -7,22 +7,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from threading import RLock
+
+from .usage_types import RequestUsage
+from .request_events import (RequestKind, observe_request, observation_enabled, observe_request_usage)
 from typing import Any, TypeVar, cast
 
 
-@dataclass
-class RequestUsage:
-    """Observed resources; cached input is a subset of input_tokens."""
-    requests: int = 0
-    input_tokens: int = 0
-    cached_input_tokens: int = 0
-    output_tokens: int = 0
-
-    def _add(self, other: RequestUsage) -> None:
-        self.requests += other.requests
-        self.input_tokens += other.input_tokens
-        self.cached_input_tokens += other.cached_input_tokens
-        self.output_tokens += other.output_tokens
 
 
 @dataclass
@@ -101,6 +91,7 @@ class UsageScope:
         self.accepted = False
         self.deferred = False
         self._lock = RLock()
+        self.shared: set[SharedUsage] = set()
 
     def __enter__(self):
         self._token = _candidate.set(self)
@@ -142,23 +133,79 @@ class UsageScope:
                 else:
                     self.collector._record(provider, value, accepted)
         self.pending.clear()
+        for charge in tuple(self.shared):
+            charge.settle(self, accepted)
+        self.shared.clear()
+
+
+class SharedUsage:
+    """Count a physical batch once; effective if any participant is adopted."""
+
+    def __init__(self, scope, participants):
+        self.collector = scope.collector
+        self.pending = scope.pending
+        self.complete = self.accepted = False
+        self.participants = set(participants)
+        for participant in self.participants:
+            participant.shared.add(self)
+
+    def settle(self, scope, accepted):
+        self.participants.discard(scope)
+        if accepted and scope.parent is not None:
+            self.participants.add(scope.parent)
+            scope.parent.shared.add(self)
+        elif accepted:
+            self.accepted = True
+        self.flush()
+
+    def flush(self):
+        if self.complete and (self.accepted or not self.participants):
+            if self.collector is not None:
+                for provider, value in self.pending.values():
+                    self.collector._record(provider, value, self.accepted)
+            self.pending.clear()
+
+
+def current_usage_scope():
+    """Capture the candidate that will adopt an independently filled unit."""
+    return _candidate.get()
 
 
 @contextmanager
-def request_attempt(provider):
-    """Enter at the actual network send, not while waiting for executor capacity."""
-    collector = _collector.get()
-    if collector is None:
-        yield None
-        return
-    value = RequestUsage(requests=1)
-    token = _attempt.set(value)
+def shared_request_usage(participants):
+    """Associate one transport charge with several existing business scopes."""
     with UsageScope() as scope:
+        owners = {owner for owner in participants if owner is not None}
+        charge = SharedUsage(scope, owners) if scope.collector is not None and owners else None
         try:
-            yield scope
+            yield
         finally:
-            scope.add(provider, value)
-            _attempt.reset(token)
+            if charge is not None:
+                scope.pending = {}
+                charge.complete = True
+                charge.flush()
+
+
+@contextmanager
+def request_attempt(provider, kind: RequestKind = RequestKind.MODEL):
+    """Collect each real attempt independently of later business adoption."""
+    with observe_request(provider, kind):
+        collector = _collector.get()
+        if collector is None and not observation_enabled():
+            token = _attempt.set(None)
+            try:
+                yield None
+            finally:
+                _attempt.reset(token)
+            return
+        value = RequestUsage(requests=1)
+        token = _attempt.set(value)
+        with UsageScope() as scope:
+            try:
+                yield scope
+            finally:
+                scope.add(provider, value)
+                _attempt.reset(token)
 
 
 def observe_tokens(data: Any) -> None:
@@ -182,10 +229,12 @@ def observe_tokens(data: Any) -> None:
     if cached is not None:
         value.cached_input_tokens = cached
     value.cached_input_tokens = min(value.input_tokens, value.cached_input_tokens)
+    if any(number is not None for number in (incoming, outgoing, cached)):
+        observe_request_usage(value)
 
 
 def usage_enabled() -> bool:
-    return _collector.get() is not None
+    return _collector.get() is not None or observation_enabled()
 
 
 F = TypeVar("F", bound=Callable[..., Awaitable[Any]])

@@ -2,19 +2,18 @@
 # pylint: disable=protected-access
 from contextlib import asynccontextmanager, aclosing
 from dataclasses import replace
-import json
 
 from .access import page_geometries
 from .content import read_content
-from .package import _read_pages, _read_translation_index
-from .render import RenderMode, RenderView, _select_translation, _effective_metadata
+from .package import _read_pages, _read_translation_index, _read_manifest
+from .render import RenderMode, RenderView, _select_translation, _effective_metadata, _read_metadata_overlay
 from ..runtime import IO_DOMAIN, worker_context, temporary_directory
 
 
 @asynccontextmanager
 async def _content_view(extraction, *, mode=RenderMode.SOURCE, translation_id=None,
                        translator=None, window=1, with_anchored=True, with_furniture=False,
-                       on_metadata=None, on_body=None, on_footnote=None, aborted=lambda: False):
+                       on_metadata=None, on_body=None, on_footnote=None, aborted=lambda: False, deferred=None):
     """No translated workspace: the consumer receives the producer directly."""
     if translator is not None and translation_id is not None:
         raise ValueError("translation_id cannot be combined with translator")
@@ -24,7 +23,7 @@ async def _content_view(extraction, *, mode=RenderMode.SOURCE, translation_id=No
         def fixed():
             from .content import chapter_paths, file_content
             from ..extractor.chapter.chapter import Reference
-            metadata = json.loads(paths.manifest.read_text(encoding='utf-8'))['document']
+            metadata = _read_manifest(paths.manifest)['document']
             dpi, sizes = _read_pages(paths.pages)
             ids = sorted({item.value.id for path in chapter_paths(paths.chapters)
                           for item in file_content(path) if isinstance(item.value, Reference)})
@@ -37,7 +36,7 @@ async def _content_view(extraction, *, mode=RenderMode.SOURCE, translation_id=No
             info = await IO_DOMAIN.run(lambda: _select_translation(
                 _read_translation_index(paths.translations), translation_id))
             layer = paths.translations / info.id
-            overlay = await IO_DOMAIN.run(lambda: json.loads((layer / 'metadata.json').read_text(encoding='utf-8')))
+            overlay = await IO_DOMAIN.run(_read_metadata_overlay, layer / 'metadata.json')
             metadata = _effective_metadata(metadata, overlay, mode)
             from ..transformer.translation_coverage import read_coverage
             coverage = await IO_DOMAIN.run(read_coverage, layer / 'coverage.xml')
@@ -98,6 +97,12 @@ async def _content_view(extraction, *, mode=RenderMode.SOURCE, translation_id=No
                     async with pcex_schedule(items, transformer, window, paths=paths, root=furniture_root,
                                              with_furniture=with_furniture, with_anchored=with_anchored,
                                              aborted=aborted, pages=pages, metadata=translate_metadata, notifier=notify) as schedule:
+                        if deferred is not None:
+                            deferred['schedule'] = schedule
+                            items = schedule.results([], [], ordered=False)
+                            async with aclosing(items):
+                                yield view, pages, numbers, items
+                            return
                         overlay = await schedule.header()
                         view = replace(view, metadata=_effective_metadata(metadata, overlay, RenderMode.REPLACE if mode == RenderMode.SOURCE else mode),
                                        language=overlay.get('language', transformer.target_language) or view.language)

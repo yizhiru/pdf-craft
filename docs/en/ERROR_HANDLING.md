@@ -2,30 +2,17 @@
 
 ## PDF directory and chapter recovery
 
-TOC anchors retain real PDF page numbers and page-local source positions, even
-when only a sparse selection of pages is extracted. A printed directory page
-excluded from body processing cannot also serve as a chapter anchor. Independent
-TOC anchors inside one refined heading still establish separate chapters; a
-single title spanning several source fragments is kept together.
+Printed directory pages are classified before paragraph analysis. Final chapter
+anchors and IDs are assigned only after traditional/refined content is adopted;
+TOC and chapters consume the same accepted heading set. Removing, demoting or
+merging a heading is not a TOC failure and does not require withdrawing refinement.
+Old derived TOCs are recomputed, not repaired by retaining stale IDs. Existing PCEX
+archives keep their original IDs; these rules apply to new extraction only.
 
-If accepted page refinement makes a TOC chapter unavailable, extraction first
-requests an `analysis` decision at stage `chapter_toc`, with fallback
-`algorithm_result`: withdraw the refinement batch once and regenerate from the
-unchanged OCR cache. Targets identify the mismatched anchors' known pages;
-affected locations cover the batch being withdrawn. If the original content
-still has unavailable anchors, a second `chapter_toc` fallback can rebuild the
-directory from the generated chapters. It removes only unavailable TOC entries,
-lifts surviving children and preserves their IDs and all chapter content.
-Unexpected chapter IDs remain errors. Neither decision silently discards pages;
-the default strict policy or a rejected decision propagates the error.
-
-After an approved page-image fallback, the directory drops anchors on those
-discarded pages, retaining surviving chapter IDs without renumbering. The
-all-pages-degraded failure rule still applies. Chapter/TOC mismatch diagnostics
-include missing and unexpected IDs and known page numbers, without book text.
-They never initiate whole-book image fallback by themselves. These fixes address
-possible causes of [service issue #229](https://github.com/oomol/pdf-craft-service/issues/229),
-not a uniquely identified production trigger.
+Real structure failures still obey the configured error policy. An approved
+page-image recovery changes the adopted content before TOC construction. All-primary-
+pages-degraded remains failure. Final validation still rejects inconsistent chapters,
+references or resources; the implementation does not suppress those checks.
 
 ## XML fill text and formatting
 
@@ -141,24 +128,20 @@ not authorize `page_image`. Pages are rendered directly from the source PDF, byp
 the broken graph. Rendering failures separately ask `pdf_render` for `page_placeholder`.
 Rejecting either decision propagates the error.
 
-This also protects extraction without LLM refinement. OCR caches and previously
-delivered previews are not rewritten or replayed. Partial degradation may complete;
+This also protects extraction without LLM refinement. OCR caches are not rewritten. Content callbacks deliver the adopted result once, after recovery. Partial degradation may complete;
 all primary pages degrading after errors still fails. Cancellation, user callback
 errors, terminal service errors and final storage/publication errors propagate.
 
-## PDF source geometry protection
+## Overlapping PDF source boxes
 
-Available since 2.6.1.
-
-Before erasing text, PCEX PDF rendering checks for text boxes that substantially
-cover unrelated source content, including figures and untranslated text. It asks
-`pdf_fill` about stage `source_geometry`, fallback `original_pdf_page`. Targets
-identify conflicting source bboxes; affected pages include complete cross-page
-paragraphs. Accepting retains those actual source PDF pages while other pages
-continue. No translated layout preview is emitted for skipped replacements;
-existing missing-translation previews can still carry original text with empty
-lines. If all primary targets degrade, the task still fails. Rejecting or raising
-from the decision callback aborts before output publication.
+Source-box overlap alone does not skip PDF replacement on a page or its
+connected paragraphs. The former area-ratio check introduced in 2.6.1 no longer
+emits `pdf_fill/source_geometry/original_pdf_page`; accepted translations proceed
+through normal layout and composition. Layout obstacles still apply. Erasure
+uses source rectangles, so inaccurate boxes can still cover figures or unrelated
+text; removing the check does not repair those boxes. Actual validation, layout
+and composition failures continue to follow the error policy, and failure of all
+primary fill targets still fails the operation.
 
 ## Upgrading from 2.5.x
 
@@ -170,7 +153,7 @@ not replace one another.
 | Removed argument or hook | Replacement |
 | --- | --- |
 | `XMLTranslator(..., max_retries=N)` or `translate_epub(..., max_retries=N)` | `retry_policy=RetryPolicy(fill=max(0, N - 1))` preserves the old total-attempt limit. The new default is 3 retries, or 4 total attempts. |
-| `FootnoteRefinement(..., max_retries=N)` | `retry_policy=RetryPolicy(analysis=N)` on the Craft instance or extraction call. |
+| `FootnoteRefinement(..., max_retries=N)` | Migrate to `Refinement(...)` and set `retry_policy=RetryPolicy(analysis=N)` on the Craft instance or extraction call. |
 | `JEV(..., retry_times=N)` | `RetryPolicy(analysis=N)`, shared with the other analysis operations. |
 | `ExtractionOptions(ignore_pdf_errors=...)` | `ErrorPolicy(ignore_pdf_render_errors=...)` passed as the execution's `error_policy`. |
 | `ExtractionOptions(ignore_ocr_errors=...)` | `ErrorPolicy(ignore_ocr_errors=...)` passed as the execution's `error_policy`. |
@@ -215,3 +198,54 @@ Temporary rate limits do not consume the retry counts above. Executor-owned `Rat
 coordinates cooling and recovery. Its per-request waiting budget raises `RateLimitTimeoutError`
 with the provider cause chain; the corresponding business ErrorPolicy then decides recovery.
 See [shared rate-limit scopes](API_REFERENCE.md#shared-rate-limit-scopes).
+
+## Recoverable model formatting
+
+XML fill restores unambiguous whitespace from the known translation before
+adoption. Cosmetic formatting alone need not trigger another model request;
+ambiguous ownership, changed wording and protected whitespace remain validated.
+See [LLM acceptance and whitespace](LLM_ACCEPTANCE.md) for the shared policy,
+HTML/CSS references and supported transport subset.
+
+
+`FailureError.frames` contains serializable filename/function/optional line locations, first for the outer exception and then its cause chain (or unsuppressed implicit context). Cycles stop traversal. It excludes source lines and frame locals; filenames may be absolute.
+
+Vendor OCR HTTP failures expose `FailureError.http_status`, `provider_code`,
+`provider_type`, and `request_id` independently of the human message. These values
+come from the JSON `error.code`/`error.type` and response headers; absent or malformed
+fields remain `None`. `image_url_unsafe` is a provider code, not a pdf-craft enum.
+`exception_chain` holds detached exception details with per-cause tracebacks. Human
+messages and `causes` may contain private input: consumers must choose a suitable
+redaction policy before logging or sending them to analytics. Structured reasons do
+not alter fallback decisions, retry classification or document usability checks.
+
+
+## Exhausted LLM repair evidence
+
+Set the keyword-only `LLM(..., failure_log_path="analysis/llm-failures")` to
+retain full interaction evidence only when a protocol repair loop exhausts its
+integrity-validation budget. The default `None` disables it. This is independent
+of response caching and ordinary `log_dir_path` events, and also works without
+`analysing_path`. Both Craft facades share the same implementation.
+
+The exception and `FailureContext.error.failure_log_id` identify
+`<failure_log_path>/<failure_log_id>/`. Read `summary.json` for the stage, model,
+targets when known, attempt count, final error and `complete` flag;
+`attempts.jsonl` contains every repair attempt's actual messages, effective
+parameters, response and validation feedback. `transports.jsonl` separately
+records transport requests/responses (including transport retries) and available
+provider request IDs. The loop ID does not replace a provider's `request_id`.
+
+Successful loops, including repaired ones, remove temporary evidence. A callback
+that accepts a fallback still receives the ID and leaves the exhausted loop's
+files available for a diagnostics archive. Cancellation and ordinary transport
+failure clean temporary records rather than creating a protocol-exhaustion log.
+Transport events are flushed in order after the request releases provider capacity.
+Evidence disk I/O does not consume the LLM transport timeout budget; cancellation
+waits for an in-flight write to settle before removing temporary records.
+Disk errors issue a `pdf_craft.llm.failure_log` warning and do not replace the
+business result; a retained summary may have `complete=false`, or no ID may be
+available if publication failed. Records are written incrementally, with only the
+current attempt in memory. Keys, Authorization values and credential-bearing URLs
+are redacted, but the remaining document text is private: restrict access and
+archive/expire these directories according to the host's retention policy.

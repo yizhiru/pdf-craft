@@ -7,7 +7,7 @@ from ._policy import decision_bridge, OMITTED, policy_operation
 
 import asyncio
 from collections.abc import Callable, Container
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from os import PathLike
 from pathlib import Path
@@ -16,7 +16,7 @@ from .error import (
     NoUsableOCRPagesError,
     PDFError,
 )
-from .footnote import FootnoteRefinement
+from .refinement import Refinement
 from .concurrency import AsyncExecutor, fatal_error_boundary
 from .jev import JEVRuntime
 from .llm import LLM, runtime_for
@@ -35,9 +35,7 @@ from .document.metadata import MetadataContent
 from .extractor.metadata import FrontPages, extract_book_metadata_from_ocr, merge_ocr_and_pdf_metadata
 from .extractor.chapter import (
     generate_chapter_files,
-    prepare_chapter_analysis,
 )
-from .extractor.chapter.page_repair import JevLlmRepairProcessor
 from .extractor.toc import TocInfo, analyse_toc
 from .document import (
     DocumentMetadata,
@@ -64,6 +62,7 @@ class _ExtractionDraft:
     includes_furniture: bool
     native_pdf_text: bytes | None
     native_pdf_text_prepared: bool
+    includes_footnotes: bool = True
 
 
 class PDFExtractionEngine:
@@ -103,6 +102,8 @@ class PDFExtractionEngine:
     @fatal_error_boundary
     async def extract_package_async(self, **kwargs):
         """Own disk queues until producers and callback consumers have unwound."""
+        if kwargs.get("refinement") is not None and not isinstance(kwargs["refinement"], Refinement):
+            raise TypeError("refinement must be Refinement or None")
         from .extractor.chapter.live import LiveExtraction
         on_metadata = kwargs.pop("on_metadata", None)
         if kwargs.get("extract_book_metadata", False) and kwargs.get("metadata_llm") is None:
@@ -136,15 +137,18 @@ class PDFExtractionEngine:
                 front = await IO_DOMAIN.run(FrontPages.open, kwargs["analysing_path"] / "ocr",
                                             count, kwargs.get("page_indexes"))
             live = LiveExtraction(directory, kwargs["analysing_path"] / "ocr",
-                                  kwargs["includes_footnotes"], on_body, on_footnote)
+                                  kwargs["includes_footnotes"], on_body, on_footnote,
+                                  refinement=(lambda: self._stream_refinement(kwargs['refinement'], kwargs))
+                                  if kwargs.get('refinement') is not None else None,
+                                  page_indexes=kwargs.get("page_indexes"))
             callback = kwargs.get("on_ocr_event")
             async def event(value):
                 if front is not None:
                     front.event(value)
                 if context is not None:
                     context._update(self._ocr.last_page_pixel_sizes, kwargs["dpi"] or 300)
-                await live.event(value)
                 await invoke_callback(callback, value)
+                await live.event(value)
             kwargs["on_ocr_event"] = event
             try:
                 if context is not None:
@@ -152,7 +156,8 @@ class PDFExtractionEngine:
                                                kwargs["analysing_path"] / "ocr" / "page_pixel_sizes.json")
                     context._update(sizes, kwargs["dpi"] or 300)
                 if front is None:
-                    return await self._extract_package_async(**kwargs, live=live, on_metadata=on_metadata)
+                    result = await self._extract_package_async(**kwargs, live=live, on_metadata=on_metadata)
+                    return result
                 from .common.tasks import joined
                 async def extract_metadata():
                     from .extractor.progress import analysis_unit
@@ -190,7 +195,7 @@ class PDFExtractionEngine:
         metadata_task = kwargs.pop("metadata_task", None)
         front_pages = kwargs.pop("front_pages", None)
         on_metadata = kwargs.pop("on_metadata", None)
-        footnote_refinement = kwargs.pop("footnote_refinement", None)
+        refinement = kwargs.pop("refinement", None)
         kwargs["error_policy"] = decision_bridge(asyncio.get_running_loop(), OMITTED)
         event_callback = kwargs.get("on_ocr_event")
         original_aborted = kwargs.get("aborted")
@@ -229,8 +234,8 @@ class PDFExtractionEngine:
             kwargs["on_ocr_event"] = callback_bridge(
                 asyncio.get_running_loop(), event_callback,
             )
-        if footnote_refinement is not None and not isinstance(footnote_refinement, FootnoteRefinement):
-            raise TypeError("footnote_refinement must be FootnoteRefinement")
+        if refinement is not None and not isinstance(refinement, Refinement):
+            raise TypeError("refinement must be Refinement")
         draft = await run_cancellable(
             OCR_DOMAIN,
             lambda aborted: self._prepare_extraction(**{**kwargs, "aborted": aborted}),
@@ -247,26 +252,15 @@ class PDFExtractionEngine:
         if metadata_task is not None:
             draft = replace(draft, document_metadata=await metadata_task)
         draft = await self._resolve_llm_stages(draft, kwargs, on_metadata, metadata_resolved=metadata_task is not None)
-        chapter_analysis = None
         try:
             if live is not None and live.analysis_error is not None:
                 raise live.analysis_error
-            from .usage import UsageScope
-            with UsageScope(provider=footnote_refinement.llm if footnote_refinement is not None else None) as refinement_usage:
-                repaired_pages = None
-                if footnote_refinement is not None:
-                    chapter_analysis = await run_cancellable(
-                        OCR_DOMAIN,
-                        lambda _aborted: prepare_chapter_analysis(draft.pages_path, draft.toc),
-                        original_aborted=original_aborted,
-                    )
-                    repaired_pages = await self._refine_pages(chapter_analysis, footnote_refinement, draft)
-                return await self._finish_with_toc_recovery(
-                    draft, analysed_pages=repaired_pages,
-                    resolved_database=(live.database if live is not None and repaired_pages is None
-                                       and not draft.toc.page_indexes else None),
-                    aborted=original_aborted, refinement_usage=refinement_usage,
-                )
+            return await self._commit_extraction(
+                draft, analysed_pages=None,
+                resolved_database=(live.database if live is not None and
+                                   (refinement is not None or not draft.toc.page_indexes) else None),
+                aborted=original_aborted, toc_llm=kwargs["toc_llm"], toc_assumed=kwargs["toc_assumed"],
+            )
         except Exception as error:
             from .extractor.recovery import recover_chapters, recoverable_structure
             if not recoverable_structure(error):
@@ -274,105 +268,128 @@ class PDFExtractionEngine:
             async with temporary_directory("pdf-craft-page-recovery-") as directory:
                 recovered = await recover_chapters(
                     draft, self._ocr, error, directory,
-                    analyses=chapter_analysis.pages if chapter_analysis is not None else (),
+                    analyses=(),
+                    adopted_database=(live.database if refinement is not None and live is not None else None),
                     aborted=original_aborted or (lambda: False),
                 )
                 draft = replace(draft, toc=recovered.toc)
-                from .common import save_xml
-                from .extractor.toc import encode as encode_toc
-                await IO_DOMAIN.run(save_xml, encode_toc(draft.toc), draft.toc_path)
-                return await run_cancellable(
-                    OCR_DOMAIN,
-                    lambda aborted: self._finish_extraction(draft, aborted=aborted, prepared_chapters=recovered.chapters),
-                    original_aborted=original_aborted,
-                )
+                return await self._commit_extraction(
+                    draft, analysed_pages=None, resolved_database=None,
+                    prepared_chapters=recovered.chapters, aborted=original_aborted,
+                    toc_llm=kwargs["toc_llm"], toc_assumed=kwargs["toc_assumed"])
 
-    async def _finish_with_toc_recovery(self, draft, *, analysed_pages, resolved_database, aborted, refinement_usage=None):
-        """Directory consistency is repaired before discarding usable pages."""
+    async def _commit_extraction(self, draft, *, analysed_pages, resolved_database, aborted,
+                                      refinement_usage=None, prepared_chapters=None,
+                                      toc_llm=None, toc_assumed=False):
+        """Commit one adopted flow before deriving any final semantic consumers."""
         from .common import save_xml
-        from .document.validation import ChapterTocMismatch
-        from .extractor.chapter.toc_identity import chapter_ids, retained_toc
+        from .extractor.commit import project_adopted, partition_adopted
+        from .extractor.progress import analysis_unit
+        from .progress import UnitKind
         from .extractor.toc import encode as encode_toc
-        from ._policy import recover
-        from .policies import FailureCategory, FailureLocation
-
-        async def finish(**options):
-            return await run_cancellable(
-                OCR_DOMAIN,
-                lambda check: self._finish_extraction(draft, aborted=check, **options),
-                original_aborted=aborted,
-            )
-
-        def targets(error):
-            return tuple(FailureLocation('page', source=str(draft.pdf_path), page_indexes=(page,),
-                                         page=self._ocr.page_geometry(page, draft.dpi or 300))
-                         for page in error.page_indexes)
-
-        try:
-            result = await finish(analysed_pages=analysed_pages, resolved_database=resolved_database)
+        async with temporary_directory("pdf-craft-adopted-") as directory:
+            adopted = directory / "chapters"
+            if prepared_chapters is None:
+                await run_cancellable(OCR_DOMAIN, lambda _check: generate_chapter_files(
+                    pages_path=draft.pages_path, chapters_path=adopted,
+                    toc=TocInfo([], draft.toc.page_indexes), analysed_pages=analysed_pages,
+                    resolved_database=resolved_database, chunk_size=128,
+                    includes_footnotes=draft.includes_footnotes), original_aborted=aborted)
+            else:
+                adopted = prepared_chapters
+            projection = directory / "pages"
+            await IO_DOMAIN.run(project_adopted, adopted, draft.pages_path, projection, draft.toc.page_indexes)
+            async with analysis_unit(UnitKind.TOC):
+                toc = await analyse_toc(
+                    pages_path=projection, toc_path=directory / 'toc.xml',
+                    toc_llm=toc_llm, toc_assumed=toc_assumed,
+                    printed_page_indexes=draft.toc.page_indexes)
+            draft = replace(draft, toc=toc)
+            await IO_DOMAIN.run(partition_adopted, adopted, draft.chapters_path, toc)
+            await IO_DOMAIN.run(save_xml, encode_toc(toc), draft.toc_path)
+            await self._write_furnitures(draft, projection, aborted)
+            result = await run_cancellable(OCR_DOMAIN, lambda check: self._finish_extraction(
+                draft, aborted=check, prepared_chapters=draft.chapters_path), original_aborted=aborted)
             if refinement_usage is not None:
                 refinement_usage.accept()
             return result
-        except ChapterTocMismatch as error:
-            mismatch = error
-        if analysed_pages is not None:
-            # A structurally legal page edit can invalidate a global TOC anchor.
-            # Withdraw the enhancement once, rather than declaring OCR unusable.
-            affected = tuple(FailureLocation('page', source=str(draft.pdf_path),
-                                              page_indexes=(page.page_index,),
-                                              page=self._ocr.page_geometry(page.page_index, draft.dpi or 300))
-                             for page in analysed_pages)
-            await recover(mismatch, FailureCategory.ANALYSIS, 'chapter_toc', 'algorithm_result',
-                          targets=targets(mismatch), affected=affected)
-            try:
-                return await finish()
-            except ChapterTocMismatch as error:
-                mismatch = error
-        await recover(mismatch, FailureCategory.ANALYSIS, 'chapter_toc', 'chapter_toc',
-                      targets=targets(mismatch))
-        # Already generated content is retained exactly. Only unavailable TOC
-        # anchors are removed, with caller approval; unexpected IDs still fail.
-        identities = await IO_DOMAIN.run(chapter_ids, draft.chapters_path)
-        toc = await IO_DOMAIN.run(retained_toc, draft.toc, identities)
-        draft = replace(draft, toc=toc)
-        await IO_DOMAIN.run(save_xml, encode_toc(toc), draft.toc_path)
-        return await finish(prepared_chapters=draft.chapters_path)
 
-    async def _refine_pages(self, chapter_analysis, footnote_refinement, draft):
-        runtime = runtime_for(
-            footnote_refinement.llm,
-            footnote_refinement.resolved_llm_executor(),
-            protocol_version="footnote-refinement-json-v1",
-        )
-
+    @asynccontextmanager
+    async def _stream_refinement(self, options, kwargs):
+        from .extractor.chapter.page_review import (
+            build_jev_review_requests, build_jev_review_states, review_threshold)
+        includes_footnotes = kwargs['includes_footnotes']
+        from .extractor.chapter.page_repair import repair_page_with_llm
+        from .extractor.progress import page_stage
+        from .common import read_xml
+        from .pdf import decode
+        from ._policy import recover, locations
+        from .policies import FailureCategory, FailureLocation
+        from .usage import UsageScope
+        from .extractor.refinement import PageResult
+        runtime = runtime_for(options.llm, options.resolved_llm_executor(),
+                              protocol_version='footnote-refinement-json-v2')
         async def request(messages, index, maximum):
-            return await runtime.request(
-                messages,
-                max_tokens=footnote_refinement.max_output_tokens,
-                retry_index=index,
-                retry_max=maximum,
-            )
-
-        async with JEVRuntime(
-            footnote_refinement.jev,
-            footnote_refinement.resolved_jev_executor(),
-        ) as jev:
-            processor = JevLlmRepairProcessor(
-                jev.evaluate,
-                request,
-                threshold=footnote_refinement.risk_threshold,
-                batch_evaluator=jev.evaluate_many,
-            )
-            from ._failure_sources import page_sources
-            from .document.access import page_geometries
-            with page_sources(page_geometries(chapter_analysis.page_pixel_sizes, draft.dpi or 300)):
-                repaired_pages = await processor(
-                    chapter_analysis.source_pages,
-                    chapter_analysis.pages,
-                    chapter_analysis.page_pixel_sizes,
-                )
-
-        return repaired_pages
+            return await runtime.request(messages, max_tokens=options.max_output_tokens,
+                                         retry_index=index, retry_max=maximum)
+        async with JEVRuntime(options.jev, options.resolved_jev_executor()) as jev:
+            async def process(previous, target, following):
+                neighbors = [page for page in (previous, target, following) if page is not None]
+                source = await IO_DOMAIN.run(lambda: [decode(read_xml(
+                    kwargs['analysing_path'] / 'ocr' / f'page_{page.page_index}.xml'))
+                    for page in neighbors])
+                def requests():
+                    for index, packet in build_jev_review_requests(
+                            source, neighbors, self._ocr.last_page_pixel_sizes,
+                            includes_footnotes=includes_footnotes, target_page_index=target.page_index):
+                        if index == target.page_index:
+                            yield index, packet
+                location = FailureLocation('page', page_indexes=(target.page_index,))
+                context = tuple(FailureLocation('page', page_indexes=(page.page_index,))
+                                for page in (previous, following) if page is not None)
+                with locations((location,)):
+                    await page_stage(target.page_index, 5)
+                    try:
+                        if includes_footnotes:
+                            from .extractor.chapter.footnote_review import review_footnote_page
+                            _, state = next(iter(build_jev_review_states(
+                                source, neighbors, self._ocr.last_page_pixel_sizes,
+                                includes_footnotes=True, target_page_index=target.page_index)))
+                            probability = await review_footnote_page(state, jev.evaluate_questions_many)
+                            if probability is None:
+                                return PageResult(target)
+                        else:
+                            from .extractor.chapter.structural_review import review_body_page
+                            probability = await review_body_page(requests(), jev.evaluate_questions_many)
+                            if probability is None:
+                                return PageResult(target)
+                    except Exception as error:
+                        await recover(error, FailureCategory.ANALYSIS, 'jev_review', 'algorithm_result',
+                                      targets=(location,), context_locations=context)
+                        return PageResult(target)
+                    if 1 - probability < review_threshold(includes_footnotes):
+                        return PageResult(target)
+                    await page_stage(target.page_index, 6)
+                    with UsageScope(provider=options.llm) as usage:
+                        try:
+                            result = await repair_page_with_llm(
+                                previous_page=previous, target_page=target, next_page=following,
+                                previous_pass_probability=None, next_pass_probability=None,
+                                target_pass_probability=probability, request=request,
+                                includes_footnotes=includes_footnotes)
+                            if any(layout.annotations.preserve_as_image for layout in result.layouts):
+                                from .extractor.page_graphics import preserve_graphics
+                                result = await run_cancellable(OCR_DOMAIN, lambda check: preserve_graphics(
+                                    result, kwargs['pdf_path'], self._ocr._get_pdf_handler(),
+                                    self._ocr.last_page_pixel_sizes[target.page_index],
+                                    kwargs['analysing_path']/'extraction'/'assets', kwargs['dpi'] or 300, check),
+                                    original_aborted=kwargs.get('aborted'))
+                        except Exception as error:
+                            await recover(error, FailureCategory.ANALYSIS, 'footnote_repair', 'algorithm_result',
+                                          targets=(location,), context_locations=context)
+                            return PageResult(target)
+                        return PageResult(result, usage.defer(), target)
+            yield process
 
     async def prepare_extract(
         self,
@@ -483,6 +500,7 @@ class PDFExtractionEngine:
             metering=metering,
             dpi=dpi,
             includes_furniture=includes_furniture,
+            includes_footnotes=includes_footnotes,
             native_pdf_text=native_pdf_text,
             native_pdf_text_prepared=native_pdf_text_prepared,
         )
@@ -499,11 +517,10 @@ class PDFExtractionEngine:
             metadata = draft.document_metadata
         if on_metadata is not None:
             await invoke_callback(on_metadata, MetadataContent(metadata or DocumentMetadata()))
-        reused = await IO_DOMAIN.run(draft.toc_path.exists)
-        async with analysis_unit(UnitKind.TOC, reused=reused):
-            toc = await analyse_toc(
-                pages_path=draft.pages_path, toc_path=draft.toc_path,
-                toc_llm=kwargs['toc_llm'], toc_assumed=kwargs['toc_assumed'])
+        from .extractor.toc.analysing import detect_printed_pages
+        printed = (await IO_DOMAIN.run(detect_printed_pages, draft.pages_path)
+                   if kwargs['toc_assumed'] else [])
+        toc = TocInfo([], [page.page_index for page in printed])
         return replace(draft, document_metadata=metadata, toc=toc)
 
     @policy_operation
@@ -542,6 +559,38 @@ class PDFExtractionEngine:
                           targets=(FailureLocation('field', source=str(pdf_path), field_path='metadata'),))
             return None
 
+    async def _write_furnitures(self, draft, projection, aborted):
+        """Optional native furniture must never discard adopted narrative pages."""
+        if not draft.includes_furniture:
+            return
+        from .document.package import _validate_furnitures
+        from .document.validation import FurnitureValidationError
+        from .extractor.recovery import recoverable_structure
+        from .extractor.toc import iter_toc
+        from ._policy import recover
+        from .policies import FailureCategory, FailureLocation
+
+        def generate(check):
+            write_furnitures(
+                draft.pdf_path, projection, draft.extraction_paths.furnitures,
+                toc=draft.toc, dpi=draft.dpi if draft.dpi is not None else 300,
+                aborted=check, native_pdf_text=draft.native_pdf_text,
+                native_pdf_text_prepared=draft.native_pdf_text_prepared,
+            )
+            _validate_furnitures(draft.extraction_paths.furnitures,
+                                 self._ocr.last_page_pixel_sizes,
+                                 {item.id for item in iter_toc(draft.toc.content)})
+
+        try:
+            await run_cancellable(OCR_DOMAIN, generate, original_aborted=aborted)
+        except Exception as error:
+            if not isinstance(error, FurnitureValidationError) and not recoverable_structure(error):
+                raise
+            await recover(error, FailureCategory.ANALYSIS, 'furniture', 'omit_furniture',
+                          targets=(FailureLocation('field', source=str(draft.pdf_path),
+                                                   member_path='furnitures.xml', field_path='furniture'),))
+            await IO_DOMAIN.run(draft.extraction_paths.furnitures.unlink, missing_ok=True)
+
     def _finish_extraction(
         self,
         draft: _ExtractionDraft,
@@ -566,17 +615,6 @@ class PDFExtractionEngine:
                 path.unlink()
             for path in prepared_chapters.glob('chapter_*.xml'):
                 shutil.copyfile(path, draft.chapters_path / path.name)
-        if draft.includes_furniture:
-            write_furnitures(
-                draft.pdf_path,
-                draft.pages_path,
-                draft.extraction_paths.furnitures,
-                toc=draft.toc,
-                dpi=draft.dpi if draft.dpi is not None else 300,
-                aborted=aborted,
-                native_pdf_text=draft.native_pdf_text,
-                native_pdf_text_prepared=draft.native_pdf_text_prepared,
-            )
         cover_path = draft.cover_path
         if cover_path is not None and not cover_path.exists():
             cover_path = None

@@ -187,21 +187,34 @@ retain the original PDF content beside successfully patched pages. See
 
 ### What PDF patching can and cannot preserve
 
-PDF patching is a page-overlay workflow, not a general-purpose PDF layout engine. Before overlays are composed, Ghostscript compiles every source page's non-Annotation content into a font-free visual base. Source vector text remains visible as linework, but is no longer selectable, searchable, or extractable; hidden OCR text is removed as well. The original page's complete `/Annots` array is instead reattached above the translated text, so links, highlights, notes, form widgets, and other PDF Annotations remain independent and interactive. The translated text is the only ordinary selectable text layer.
+The default patcher preserves source fonts and graphics. Before drawing the background masks and Qt translation, it deletes each source character whose bounding box overlaps or touches a padded erase rectangle, including invisible OCR text. Characters outside those masks remain selectable. Shared Forms are edited per invocation. Text used as a clipping path raises a composition error when hit, because removing it would change graphics. Visual Stamps are flattened; interactive annotations are restored above the translation. Ghostscript is only needed when explicitly selecting the legacy outline compiler.
 
 For each padded source box, the eraser renders the original page only to estimate a local, frequency-weighted median RGB background color, then covers the complete rectangle with that color. It intentionally does not restore paper texture, rules, formulae, or artwork. It replaces text and subtitle layouts only; tables and images are not translated in place.
 
 The source PDF and extraction must match. `pages.xml` must contain geometry for every chapter page and its page numbers must be valid for the source file. There is no fallback to OCR caches or re-rendering to recover missing geometry. PDF translation uses replacement text and does not accept a submission mode. Ordinary text that cannot fit its available source regions is force-written from its first source bbox at the minimum size, even when it extends past normal geometry; a headline first uses its natural rightward overflow and then uses the same final fallback when necessary.
 
-For custom fonts, semantic title/body styles, fit rules, alignment, or erase padding, use the lower-level public `PDFPatcher`, `PatchTextOptions`, `PatchTextStyle`, `EraseOptions`, and `PDFTranslationPipeline` APIs described in the [API reference](API_REFERENCE.md). When `font_name` is omitted (or empty), patching selects one real local Qt font family and keeps it for the entire run. An explicitly configured but unavailable family does not stop patching: Qt uses its normal fallback chain. PDF patching requires the local Qt/PySide6 runtime, Poppler for the default background-sampling handler, Ghostscript, and suitable fonts.
+For custom fonts, semantic title/body styles, fit rules, alignment, or erase padding, use the lower-level public `PDFPatcher`, `PatchTextOptions`, `PatchTextStyle`, `EraseOptions`, and `PDFTranslationPipeline` APIs described in the [API reference](API_REFERENCE.md). When `font_name` is omitted (or empty), patching selects one real local Qt font family and keeps it for the entire run. An explicitly configured but unavailable family does not stop patching: Qt uses its normal fallback chain. PDF patching requires the local Qt/PySide6 runtime, Poppler for the default background-sampling handler, and suitable fonts.
 
 During translation, a model may flatten source LaTeX into natural text such as “16 times”. XML fill validates its complete text against that translation first. Only after the fill loop accepts the response does the program restore the original formulas. This deliberate post-processing may change their textual representation without starting another fill request.
 
 `render_inline_formulas=True` is the default: available Matplotlib and TeX produce vector formula fragments, while a disabled or unavailable renderer (or one failed formula) falls back to readable plain text without failing the PDF. Vector fragments include a plain-text PDF `/ActualText` semantic replacement; this is not a complete tagged-PDF structure, so reader-specific selection and copy order relative to surrounding text are not guaranteed.
 
+Formula fragments carry only the used glyph contours, retaining TeX's optical
+size and baseline metrics. They do not embed an entire Type1 font for a few
+characters at each fitted size. Source graphics and ordinary translated text
+continue to use their existing PDF resources and text layers.
+
 When `max_font_size` is omitted from `PatchTextOptions` or a `PatchTextStyle`, text uses automatic geometry-driven fitting rather than a typographic default size. Its search starts from a small internal probe and expands until the source boxes reject the next size; the largest size that fits wins. Supplying a numeric `max_font_size` remains an explicit hard ceiling, including values such as `12`.
 
 ### Headline hierarchy and bounded layout windows
+
+For ordinary fitting, an OCR box's bottom is a target, not an absolute limit:
+real clearance before neighbouring content may be used. Neighbouring boxes
+that already overlap are still protective. Fitting and page normalization may
+not expand through the occupied side beyond the source edge; nested boxes
+conservatively protect both edges. This prevents amplification of existing
+source overlap rather than repairing that overlap. Headline overflow and the
+explicit minimum-size force-write fallback retain their existing rules.
 
 PDF patching treats each `TextFlowItem` as one text flow, even when it has source boxes on more than one page. Its first pass chooses one uniform fitted size and moves complete wrapped lines through ordered source boxes. A second, page-local normalization may then move each already-assigned box toward its semantic-level target size without moving text between boxes or changing that box's line count. Qt remains responsible for ordinary Unicode shaping, wrapping, bidirectional text, and font fallback; pdf-craft does not add language-specific line-break rules. A rendered inline formula, together with its immediately following visible spacer, is the sole indivisible atom.
 
@@ -282,3 +295,13 @@ coordinate mapping, timing and output semantics.
 See [error handling](ERROR_HANDLING.md) for strict defaults, source locations and task-wide all-fallback protection.
 
 Translation progress uses cumulative source words; see [the event and counting contract](TRANSLATION_PROGRESS.md).
+
+
+Pure PDF inspection/rendering continues to use Poppler. Character removal is an editing operation: its font/CMap and content-stream reads may use pdfminer and pypdf without adding a preflight gate to extraction. ExtGState fonts are honored; Hidden/NoView Stamps remain invisible in the screen-view base.
+
+
+Regions deliberately excluded (`ignored`) by page analysis remain occupied for
+native furniture extraction; they cannot re-enter translation as unclaimed text.
+Uncovered native running heads and folios retain their normal behavior. Exclusion
+does not erase the source PDF background: disabling footnotes may leave original
+notes visible, but must not translate and fill them through furniture.

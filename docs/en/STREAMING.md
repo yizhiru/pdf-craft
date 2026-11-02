@@ -9,7 +9,7 @@ after successful validation/packaging.
 
 | Operation | Content callbacks | Payload |
 | --- | --- | --- |
-| PDF → PCEX extraction | `ExtractionOptions.on_body` / `on_footnote` | Independent PCEX XML `Element` snapshots |
+| PDF → PCEX extraction | `ExtractionOptions.on_body` / `on_footnote` | Independent page-processed PCEX XML `Element` snapshots |
 | PCEX translation, Markdown or EPUB rendering | `on_body` / `on_footnote` | `ParagraphContent[SourceRegion]`, one whole paragraph |
 | PCEX → PDF patching or translation | `on_body` / `on_footnote` | `PDFParagraphContent`, one whole paragraph with final layout |
 | Existing EPUB translation | `on_body` | `EpubFragmentContent`, one atomic translation fragment |
@@ -17,9 +17,9 @@ after successful validation/packaging.
 
 The content, geometry and metadata value classes are importable from `pdf_craft`;
 XML snapshots use `xml.etree.ElementTree.Element`. Content callbacks are separate
-from progress events such as `on_extraction_event` and `on_translation_event`. In streaming
-translation, whole-book totals can be `None` until known; do not require an initial
-percentage. See the [2.5.0 release notes](../changelog/v2.5.0.md) for the original
+from progress events such as `on_extraction_event` and `on_translation_event`. Standard PCEX/EPUB translation scans source words and unit counts before operation
+STARTED; word progress is not a guarantee that content callbacks or file publication
+have caught up. See the [2.5.0 release notes](../changelog/v2.5.0.md) for the original
 callback APIs and [2.5.1](../changelog/v2.5.1.md) for optional EPUB locations.
 
 ## PDF extraction
@@ -40,7 +40,9 @@ extraction = await AsyncPDFCraft(pdf_options).extract_pdf(
 ```
 
 Both callbacks are optional and accept synchronous or asynchronous functions.
-Enable footnote extraction with `FootnoteOptions` to recognize footnotes.
+Enable footnote extraction with `ExtractionOptions(footnotes=True)`. Page refinement
+is independent: pass `refinement=Refinement(...)` with both JEV and LLM, even when
+`footnotes=False`. Disabled footnotes never emit `on_footnote` content.
 `on_body` receives one closed PCEX flow item: `<text>`, `<standalone-asset>`, or
 `<display-formula>`. `on_footnote` receives one closed `<ref>` definition containing
 `<mark>` and `<flow>`. The XML vocabulary is specified in [PCEX_FORMAT.md](PCEX_FORMAT.md).
@@ -49,14 +51,43 @@ the artifact. Fragment page numbers, source orders, and pixel bounding boxes are
 preserved; source page geometry is recorded in the resulting `pages.xml`.
 Asset hashes refer to extraction resources, not embedded image bytes.
 
-These notifications describe the traditional cross-page analysis before global
-TOC exclusion, heading-level finalization, punctuation normalization, and optional
-footnote refinement. They are not a replay of the finalized chapter files. Unknown
-footnote ownership remains preserved in the final narrative; these unresolved items
-are delivered through `on_body` in source reading order after page ownership closes,
-without an out-of-order EOF appendix. Empty projected
-fragments keep their source identities. The complete archive remains the authority
-for final structure, definitions, and resource validation.
+PDF extraction is a page pipeline. Each JEV job starts when its target and available
+initial neighbors are ready. Its optional LLM repair follows that page's decision,
+without waiting for other JEV jobs. Neighbor context always uses immutable initial
+pages. Only the target JEV score enters the LLM prompt; neighbor scores are never
+disclosed, even if already available. A pending earlier OCR page outside a job's
+three-page neighborhood cannot block that job: pages 2–4 can start page 3's
+JEV/LLM while page 1 is pending. Ordered paragraph delivery still waits for page 1.
+Cross-window footnote identities and paragraph predecessors are bound during
+ordered assembly, without feeding refined neighbors back into requests.
+
+Page results may finish out of order. Ordered incremental assembly closes complete
+paragraphs and footnote definitions and immediately enqueues their callbacks. Each
+channel is ordered and delivered exactly once, with no final replay. This replaces
+the temporary pre-refinement previews restored by the 2.6.7 hotfix: callbacks now
+represent processed pages, not an initial preview followed by a repaired revision.
+Pages that need no repair use their initial result.
+
+Final TOC, heading levels, printed-directory exclusion and chapter partitioning may
+change the artifact's organization; callbacks do not mirror those global edits and
+must not wait for them. Metadata is independent of the content stream. A bounded
+page window and upstream admission apply backpressure; completed content and
+notification backlogs use disk. Callback errors and cancellation abort the operation;
+receiving content is not a task-success signal.
+
+Maintain barrier regressions proving that later OCR, unrelated JEV work and final
+TOC completion cannot delay ready downstream work or closed content. See the
+[design rationale and tradeoffs (Chinese)](../design/pdf-extraction-streaming.md).
+
+### Analysis cache migration
+
+Raw OCR pages remain source evidence and can be reused under the existing OCR
+cache rules. Derived TOC/chapter/furniture files are rebuilt from this operation's
+adopted content; an existing `toc.xml` is not proof of validity. No version/config
+fingerprint exists for those old derived files, so they are never reused as input.
+Intermediate and degraded semantic results cannot overwrite OCR evidence. Existing
+PCEX files retain their format and identities; re-extracting a PDF can assign new
+chapter IDs because IDs now belong to the final adopted heading set.
 
 ## EPUB translation
 
@@ -248,3 +279,22 @@ original text, clipped to 480 characters, and requires only source lookahead. Bo
 footnote callbacks are independently ordered; they can precede ordered renderer
 consumption. Progress reports actual work and may interleave. See
 [progress and scheduling](TRANSLATION_PROGRESS.md#pcex-scheduling-and-delivery).
+
+PCEX translation waits for successful input completion before deciding that a queue is
+empty. Title-dependent furniture waits for the title result (including explicit
+fallback); body and footnote delivery each drain all pending content before their
+channel ends. A failed or cancelled input scan is not normal EOF. Successful
+completion includes callback delivery as well as the final artifact; silently
+omitted content is not a fallback.
+
+## Local completion and PDF layout latency (2.6.7)
+
+PAGE stage 7 / COMPLETED means page OCR, JEV, optional LLM refinement and necessary validation have finished; it does not wait for paragraph assembly, TOC or publication. Only operation completion promises the final artifact. Subsequent recovery does not reopen completed page units.
+
+Accepted EPUB atomic fragments enter ordered delivery immediately, without waiting for the chapter or next chapter. A unit split across groups, or contained by an unfinished atomic owner, still waits for its own complete outcome; rejected partial translations are never previewed.
+
+PDF patching consumes ready body, note and furniture results. Furniture jobs are page fragments or shared templates, translated once and joined only by dependent pages. Metadata is joined at publication, not before layout. Whole paragraphs retain first-pass cross-bbox layout; each paragraph is fitted once when ready, with frozen contributions spooled per page. A page waits only for paragraphs/furniture directly touching it, not the transitive connected component. A cross-page callback waits for all of its own final regions; final PDF page order is assembled afterward. Body and note notifications each retain source order without a shared cross-channel delivery barrier.
+
+Words, content and publication are independent observations: none is delayed to synchronize with another. Necessary atomic/page dependencies and slow user callbacks may still delay notifications. Custom whole-element translator extensions keep their explicit batch contract; they do not acquire the standard XMLTranslator's streaming guarantee.
+
+Independent PDF pages do not inherit font sizes from whichever page finishes first. Headings use body references on their own page, or the configured headline fallback when none exists. Legacy ordered batch layout retains its preceding-body rule.

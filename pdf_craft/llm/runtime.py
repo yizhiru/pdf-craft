@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from ..request_events import request_call
+
 from pdf_craft.usage import UsageCollector
 import asyncio
 import hashlib
@@ -24,6 +26,7 @@ from jinja2 import Template
 from tiktoken import Encoding, get_encoding
 from openai.types.chat import ChatCompletionMessageParam
 
+from ..request_events import observe_response, invalid_response, response_hook, request_timed_out
 from .._policy import policy_operation
 from ..usage import request_attempt, observe_tokens, usage_enabled as _usage_enabled
 from .._request_headers import extra_header_arguments
@@ -33,9 +36,11 @@ from ..concurrency import (
     AsyncExecutor, NonContinuableError, OperationError, RateLimitedError, fatal_error_boundary,
 )
 from .core import LLM
+from .failure_log import active_log
 from .error import is_retry_error
 from .increasable import Increasable
 from .types import Message, MessageRole
+from ..common import safe_text
 
 _CACHE_LOCK = threading.Lock()
 _LOGGER_LOCK = threading.Lock()
@@ -124,9 +129,12 @@ class LLMRuntime:
         self, messages: list[ChatCompletionMessageParam], max_tokens,
         temperature, top_p, *, force_ipv4: bool,
     ) -> str:
+        client_type = httpx.AsyncClient if force_ipv4 else openai.DefaultAsyncHttpxClient
         http_client = (
-            httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"))
-            if force_ipv4 else None
+            client_type(
+                transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0") if force_ipv4 else None,
+                event_hooks={"response": [response_hook]},
+            ) if force_ipv4 or self.config.on_request is not None else None
         )
         # Scope the client to its event loop.
         stream = None
@@ -142,11 +150,17 @@ class LLMRuntime:
                 stream_options={"include_usage": True} if _usage_enabled() else openai.omit,
                 **extra_header_arguments(),
             )
+            observe_response(getattr(stream, "response", None))
+            evidence = active_log()
+            if evidence is not None:
+                headers = getattr(getattr(stream, "response", None), 'headers', {})
+                evidence.provider_request(headers.get('x-request-id'))
             parts: list[str] = []
             async for chunk in stream:
                 observe_tokens(getattr(chunk, "usage", None))
-                if chunk.choices and chunk.choices[0].delta.content:
-                    parts.append(chunk.choices[0].delta.content)
+                text = _stream_content(chunk)
+                if text:
+                    parts.append(text)
             return "".join(parts)
         finally:
             # Separate allowances ensure a stalled stream close cannot prevent
@@ -197,6 +211,7 @@ class LLMContext(AbstractAsyncContextManager["LLMContext"]):
 
     @policy_operation
     @fatal_error_boundary
+    @request_call
     @rate_limit_request
     async def request(
         self, input, max_tokens=None, temperature=None, top_p=None, *,
@@ -209,6 +224,10 @@ class LLMContext(AbstractAsyncContextManager["LLMContext"]):
             temperature, self.runtime._temperature, retry_index, retry_max,
         )
         top_p = self.runtime._scheduled(top_p, self.runtime._top_p, retry_index, retry_max)
+        evidence = active_log()
+        if evidence is not None:
+            evidence.configure(self.runtime.config, messages,
+                {'max_tokens': max_tokens, 'temperature': temperature, 'top_p': top_p}, self.context_id)
         key = self._cache_key(messages, max_tokens, temperature, top_p) if use_cache else None
         cache_path = self.runtime.config.cache_path
         if key and cache_path:
@@ -216,7 +235,7 @@ class LLMContext(AbstractAsyncContextManager["LLMContext"]):
             cached_text = await IO_DOMAIN.run(_read_cached, cached)
             if cached_text is not None:
                 await self._log_async("cache-hit", 0, key=key)
-                return cached_text
+                return safe_text(cached_text)
         await self._log_async("cache-miss", 0, key=key)
         last_error: BaseException | None = None
         empty_attempts = 0
@@ -239,15 +258,30 @@ class LLMContext(AbstractAsyncContextManager["LLMContext"]):
             while attempt <= self.runtime.config.retry_times:
                 try:
                     await self._log_async("request", attempt + 1, key=key)
+                    timeout_scope: asyncio.Timeout | None = None
                     async def invoke_once() -> str:
                         nonlocal transport_attempts
                         transport_attempts += 1
                         try:
                             with request_attempt(self.runtime.config) as attempt_usage:
-                                text = await self.runtime._invoke_for_request(
-                                    messages, max_tokens, temperature, top_p,
-                                    force_ipv4=force_ipv4,
-                                )
+                                try:
+                                    if evidence is not None:
+                                        evidence.request(self.runtime.config, messages,
+                                            {'max_tokens': max_tokens, 'temperature': temperature, 'top_p': top_p},
+                                            self.context_id)
+                                    raw_text = await self.runtime._invoke_for_request(
+                                        messages, max_tokens, temperature, top_p,
+                                        force_ipv4=force_ipv4,
+                                    )
+                                    if evidence is not None:
+                                        evidence.response(raw_text)
+                                    text = safe_text(raw_text)
+                                except asyncio.CancelledError:
+                                    if timeout_scope is not None and timeout_scope.expired():
+                                        request_timed_out()
+                                    raise
+                                if not text.strip():
+                                    invalid_response()
                                 if text.strip() and attempt_usage is not None:
                                     attempt_usage.accept()
                                 return text
@@ -259,27 +293,33 @@ class LLMContext(AbstractAsyncContextManager["LLMContext"]):
                                 raise
                             raise normalized from error
 
-                    if deadline is None:
-                        response = await self.runtime.executor.run(invoke_once)
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            await raise_timeout(attempt + 1)
-                        try:
+                    try:
+                        if deadline is None:
+                            response = await self.runtime.executor.run(invoke_once)
+                        else:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                await raise_timeout(attempt + 1)
                             # Keep transport and cleanup on the caller task.
                             # Python 3.11 wait_for can detach its child when the
                             # caller is cancelled again during child teardown.
-                            async with asyncio.timeout(remaining):
+                            async with asyncio.timeout(remaining) as timeout_scope:
                                 response = await self.runtime.executor.run(invoke_once)
-                        except asyncio.TimeoutError as error:
-                            await self._log_async(
-                                "timeout", attempt + 1, key=key, error=error,
-                            )
-                            raise LLMTransportError(
-                                "LLM request exceeded its total timeout",
-                                attempts=transport_attempts,
-                                cause=error,
-                            ) from error
+                    except asyncio.TimeoutError as error:
+                        await self._log_async("timeout", attempt + 1, key=key, error=error)
+                        raise LLMTransportError(
+                            "LLM request exceeded its total timeout",
+                            attempts=transport_attempts,
+                            cause=error,
+                        ) from error
+                    finally:
+                        # Disk I/O neither holds provider capacity nor consumes
+                        # the shared budget for subsequent transport retries.
+                        if evidence is not None:
+                            started = time.monotonic()
+                            await evidence.flush()
+                            if deadline is not None:
+                                deadline += time.monotonic() - started
                     if not response.strip():
                         empty_attempts += 1
                         await self._log_async("empty-response", attempt + 1, key=key)
@@ -383,6 +423,26 @@ class LLMContext(AbstractAsyncContextManager["LLMContext"]):
                 **({"error": type(error).__name__} if error else {}),
             }, ensure_ascii=False))
             _close_file_handlers(logger)
+
+
+def _stream_content(chunk) -> str | None:
+    """Validate the consumed protocol fields, not arbitrary runtime failures.
+
+    The SDK's permissive construction may leave null or incorrectly typed fields
+    in otherwise typed chunks. Role/finish chunks may have content=None, and
+    usage-only chunks have an empty choices list.
+    """
+    choices = getattr(chunk, 'choices', None)
+    if isinstance(choices, list):
+        if not choices:
+            return None
+        delta = getattr(choices[0], 'delta', None)
+        if delta is not None and hasattr(delta, 'content'):
+            content = delta.content
+            if content is None or isinstance(content, str):
+                return content
+    invalid_response()
+    raise ValueError('LLM stream chunk has invalid choices, delta or content')
 
 
 def runtime_for(

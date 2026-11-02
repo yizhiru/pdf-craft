@@ -157,26 +157,47 @@ def locations(
 
 
 def error_details(error: Exception) -> FailureError:
+    import traceback
+
     chain: list[str] = []
+    exceptions: list[FailureError] = []
+    provider: dict = {}
+    frames: list[dict[str, str | int]] = []
     seen: set[int] = set()
     cause: BaseException | None = error
-    request_id = code = None
+    request_id = code = failure_log_id = None
     attempts = None
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
+        frames.extend({"filename": frame.filename, "function": frame.name,
+                       **({"lineno": frame.lineno} if frame.lineno is not None else {})}
+                      for frame in traceback.extract_tb(cause.__traceback__))
         if cause is not error:
             chain.append(
                 f"{type(cause).__module__}.{type(cause).__qualname__}: {cause}"
             )
+        local_frames = tuple({"filename": frame.filename, "function": frame.name,
+                              **({"lineno": frame.lineno} if frame.lineno is not None else {})}
+                             for frame in traceback.extract_tb(cause.__traceback__)[-40:])
+        exceptions.append(FailureError(
+            type=f"{type(cause).__module__}.{type(cause).__qualname__}",
+            message=str(cause), frames=local_frames,
+            failure_log_id=getattr(cause, "failure_log_id", None),
+        ))
+        for name in ("http_status", "provider_code", "provider_type"):
+            value = getattr(cause, name, None)
+            if value is not None and name not in provider:
+                provider[name] = value
         attempts = attempts or getattr(cause, "attempts", None)
         request_id = request_id or getattr(cause, "request_id", None)
+        failure_log_id = failure_log_id or getattr(cause, "failure_log_id", None)
         code = (
             code
             or getattr(cause, "code", None)
             or getattr(cause, "status_code", None)
             or getattr(getattr(cause, "response", None), "status_code", None)
         )
-        cause = cause.__cause__
+        cause = cause.__cause__ or (None if cause.__suppress_context__ else cause.__context__)
     return FailureError(
         f"{type(error).__module__}.{type(error).__qualname__}",
         str(error),
@@ -184,6 +205,10 @@ def error_details(error: Exception) -> FailureError:
         request_id,
         attempts,
         tuple(chain),
+        tuple(frames),
+        **provider,
+        exception_chain=tuple(exceptions),
+        failure_log_id=failure_log_id,
     )
 
 

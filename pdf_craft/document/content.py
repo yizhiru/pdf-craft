@@ -10,9 +10,9 @@ from contextlib import aclosing
 from pathlib import Path
 from xml.etree.ElementTree import Element
 
-from ..common import indent, save_xml
+from ..common import save_xml
 from ..extractor.chapter.chapter import (
-    Chapter, FlowItem, Reference, TextFlowItem, SourceAsset, _encode_flow, _encode_reference,
+    Chapter, FlowItem, Reference, TextFlowItem, SourceAsset, _encode_flow, _encode_reference, indent_chapter,
 )
 from ..runtime import IO_DOMAIN, worker_iter
 
@@ -55,20 +55,14 @@ def file_content(path: Path):
     independent stream channel. They are not copied into every body paragraph.
     """
     from xml.etree.ElementTree import iterparse
-    from .package import _v3_chapter_xml
     from ..extractor.chapter.chapter import decode
-    from io import BytesIO
-    # Legacy chapters have a different source namespace. Keep the established
-    # migration codec, then use the same item parser for the migrated XML.
-    with path.open('rb') as probe:
-        first_tags = []
-        for event, element in iterparse(probe, events=('start',)):
-            del event
-            first_tags.append(element.tag)
-            if len(first_tags) == 2:
-                break
-    document = BytesIO(_v3_chapter_xml(path)) if first_tags[-1:] == ['body'] else path.open('rb')
+    document = path.open('rb')
     with document:
+        # Only printed labels are needed by occurrences. Read that scalar
+        # metadata without decoding/copying definition bodies, before yielding
+        # paragraphs; no translated definition or provider request is awaited.
+        marks = _reference_marks(document)
+        document.seek(0)
         stack = []
         chapter_id, level, body_index, note_index = None, -1, 0, 0
         for event, element in iterparse(document, events=('start', 'end')):
@@ -93,7 +87,10 @@ def file_content(path: Path):
                     for occurrence in element.iter('ref'):
                         definition = Element('ref', {'id': occurrence.get('id', '')})
                         mark = Element('mark')
-                        mark.text = '?'
+                        identifier = occurrence.get('id', '')
+                        if identifier not in marks:
+                            raise ValueError(f'Reference {identifier} has no definition')
+                        mark.text = marks[identifier]
                         definition.extend((mark, Element('flow')))
                         references.append(definition)
                 if len(references):
@@ -108,6 +105,22 @@ def file_content(path: Path):
                 stack[-2].remove(element)
                 element.clear()
             stack.pop()
+
+
+def _reference_marks(document):
+    from xml.etree.ElementTree import iterparse
+    marks, stack = {}, []
+    for event, element in iterparse(document, events=('start', 'end')):
+        if event == 'start':
+            stack.append(element)
+            continue
+        if element.tag == 'mark' and len(stack) == 4 and stack[-3].tag == 'references':
+            marks[stack[-2].get('id', '')] = element.text or ''
+        if len(stack) > 1:
+            stack[-2].remove(element)
+        element.clear()
+        stack.pop()
+    return marks
 
 
 def asset_contexts(path: Path):
@@ -222,5 +235,5 @@ class ChapterWriter:
             if len(self.references):
                 self.root.append(self.references)
             self.path.mkdir(parents=True, exist_ok=True)
-            save_xml(indent(self.root), self.path / self.filename)
+            save_xml(indent_chapter(self.root), self.path / self.filename)
             self.root = None

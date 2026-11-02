@@ -185,19 +185,22 @@ class UsageTests(IsolatedAsyncioTestCase):
         self.assertEqual(usage.report()[llm], Usage(RequestUsage(2, 10, 0, 2), RequestUsage(2, 10, 0, 2)))
 
     async def test_jev_low_probability_is_effective_and_invalid_probability_is_wasted(self):
-        jev, usage = JEV('secret'), UsageCollector()
-        sdk = MagicMock()
-        sdk.__aenter__ = AsyncMock(return_value=sdk)
-        sdk.__aexit__ = AsyncMock()
-        sdk.system_one = AsyncMock(side_effect=[SimpleNamespace(
-            usage=SimpleNamespace(input_tokens=40, output_tokens=1),
-            nouls={'page_passes_strict_standard': SimpleNamespace(noul=value)}) for value in (0.1, 2)])
-        with patch('pdf_craft.jev.AsyncTypeSafeClient', return_value=sdk):
-            async with JEVRuntime(jev, ConcurrentExecutor(FixedCapacity(1))) as client:
-                self.assertEqual(await client.evaluate(1, {'state': {}, 'questions': {}}, usage=usage), 0.1)
-                with self.assertRaises(Exception):
-                    await client.evaluate(2, {'state': {}, 'questions': {}}, usage=usage)
-        self.assertEqual(usage.report()[jev], Usage(RequestUsage(1, 40, 0, 1), RequestUsage(1, 40, 0, 1)))
+        for method in ('evaluate', 'evaluate_questions'):
+            jev, usage = JEV('secret'), UsageCollector()
+            sdk = MagicMock()
+            sdk.__aenter__ = AsyncMock(return_value=sdk)
+            sdk.__aexit__ = AsyncMock()
+            sdk.system_one = AsyncMock(side_effect=[SimpleNamespace(
+                usage=SimpleNamespace(input_tokens=40, output_tokens=1),
+                nouls={'page_passes_strict_standard': SimpleNamespace(noul=value)}) for value in (0.1, 2)])
+            with patch('pdf_craft.jev.AsyncTypeSafeClient', return_value=sdk):
+                async with JEVRuntime(jev, ConcurrentExecutor(FixedCapacity(1))) as client:
+                    evaluate = getattr(client, method)
+                    expected = 0.1 if method == 'evaluate' else {'page_passes_strict_standard': 0.1}
+                    self.assertEqual(await evaluate(1, {'state': {}, 'questions': {'page_passes_strict_standard': {'type': 'noul'}}}, usage=usage), expected)
+                    with self.assertRaises(Exception):
+                        await evaluate(2, {'state': {}, 'questions': {'page_passes_strict_standard': {'type': 'noul'}}}, usage=usage)
+            self.assertEqual(usage.report()[jev], Usage(RequestUsage(1, 40, 0, 1), RequestUsage(1, 40, 0, 1)))
 
     async def test_ocr_usage_survives_invalid_content_and_raw_decode_rejection(self):
         config = DeepSeekOCRVendorConfig('https://invalid', 'key', 'ocr', retry_times=0)
@@ -269,7 +272,10 @@ class UsageTests(IsolatedAsyncioTestCase):
             return 'https://images.invalid/page.png'
         with TemporaryDirectory() as directory:
             image = Path(directory) / 'page.png'
-            Image.new('RGB', (4, 4), 'white').save(image)
+            with Image.new('RGB', (4, 4), 'white') as rendered:
+                # Both mocked requests require visible input, including pass 2.
+                rendered.putpixel((3, 3), (0, 0, 0))
+                rendered.save(image)
             client = VendorOCRRuntime(config, ConcurrentExecutor(FixedCapacity(1)), resolve)
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
                 client._client = transport
@@ -288,6 +294,10 @@ class UsageTests(IsolatedAsyncioTestCase):
         executor = ConcurrentExecutor(FixedCapacity(3))
         async def invoke(_self, messages, *_args, **_kwargs):
             observe_tokens({'prompt_tokens': 10, 'completion_tokens': 2})
+            if messages[0].message.startswith('Execute each independent conversation'):
+                import json
+                return json.dumps([{'id': unit['id'], 'text': unit['messages'][-1]['content']}
+                                   for unit in json.loads(messages[-1].message)])
             return messages[-1].message
         async def fill(transformer, hill_climbing, **_kwargs):
             await transformer._fill_runtime.request('fill', use_cache=False)
@@ -322,7 +332,7 @@ class UsageTests(IsolatedAsyncioTestCase):
 
 class SizeTests(IsolatedAsyncioTestCase):
     async def test_pcex_preview_matches_progress_for_all_options(self):
-        async def identity(_self, text):
+        async def identity(_self, text, **_kwargs):
             return text
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -341,7 +351,7 @@ class SizeTests(IsolatedAsyncioTestCase):
                     self.assertEqual(events[0].total_words, expected)
 
     async def test_epub_preview_matches_progress_without_output_or_model(self):
-        async def identity(_self, text):
+        async def identity(_self, text, **_kwargs):
             return text
         with TemporaryDirectory() as directory:
             root = Path(directory)

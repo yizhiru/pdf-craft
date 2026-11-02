@@ -58,6 +58,11 @@ formula asset occurs exactly once under `<display-formula>`, never under
 `asset_hash` identifies `assets/<hash>.png`; `display-formula` is a flow
 boundary, not an anchored asset.
 
+Text and whitespace inside `fragment` and asset `title`/`content`/`caption`
+are semantic mixed content, including nested HTML. Writers must not add pretty-print
+indentation there: adjacent inline nodes have no implicit separator, and existing
+whitespace-only text/tails must be preserved. Only structural XML is indented.
+
 ### Reflow rendering of anchored assets
 
 An asset nested in `<text>` records its reading position inside one logical
@@ -207,11 +212,24 @@ translations = craft.list_translations(translated)
 
 Stored translations contain replacement text only. Markdown and EPUB rendering select source-only, replacement, or bilingual output with `RenderMode`; replacement and bilingual modes accept a translation ID or deterministically default to the first indexed entry. PDF patching accepts an explicit translation ID and applies its narrative, metadata, and furniture coverage; anchored fields remain reflow-output content because PCEX has no field-level PDF geometry.
 
+### Page furniture section identity
+
+Newly extracted `furnitures.xml` assigns every page-local `<section>` a positive decimal
+`id`, starting at 1 on each page. Its persisted identity is `(page_index, id)`;
+`det` describes geometry only. Different sections may have exactly the same rectangle.
+Translation, snapshots and PDF patching preserve these IDs without renumbering.
+Furniture coverage stores `page_index`, `section_id`, `det` and `state`; the
+rectangle must still match the referenced section, but it does not identify it.
+
+Legacy sections without `id` and their coverage without `section_id` remain readable
+using the original `(page_index, det)` key. Existing archives are not silently
+renumbered. Ambiguous duplicate identities in legacy input remain invalid.
+
 ### `translations/` identity and isolation
 
 `translations/index.json` contains exactly one `translations` array. Each item has exactly `id`, `target_language`, and ISO 8601 `created_at` fields. The ID must be 4-32 ASCII letters, digits, underscores, or hyphens, begin with a letter or digit, be unique in this file, and name the matching directory. Language is deliberately not an identity.
 
-Every layer has the same chapter filenames as the source. Correspondence uses existing PCEX identities: chapter identity, fragment `(page_index, source_order)`, paragraph first-fragment identity, reference `(page_index, order)` within its chapter, and image/table asset flow slot. A layer may change translated text but must not change those identities, page geometry, or asset structure. Image/table fields may differ only for slots marked `translated` by anchored coverage. `coverage.xml` may refer only to source identities. The narrative section remains present when it has no entries; optional anchored and furniture sections are omitted when they have no coverage. Optional translated furniture retains `(pattern_id, position_id)` and `(page_index, det)` identities. `metadata.json` is a field-name overlay; it needs no artificial node IDs and must contain a `language` equal to the indexed target language.
+Every layer has the same chapter filenames as the source. Correspondence uses existing PCEX identities: chapter identity, fragment `(page_index, source_order)`, paragraph first-fragment identity, reference `(page_index, order)` within its chapter, and image/table asset flow slot. A layer may change translated text but must not change those identities, page geometry, or asset structure. Image/table fields may differ only for slots marked `translated` by anchored coverage. `coverage.xml` may refer only to source identities. The narrative section remains present when it has no entries; optional anchored and furniture sections are omitted when they have no coverage. Optional translated furniture retains `(pattern_id, position_id)` and `(page_index, section_id)` identities. `metadata.json` is a field-name overlay; it needs no artificial node IDs and must contain a `language` equal to the indexed target language.
 
 `translate_extraction()` treats an image/table asset nested in `<text>` as an
 opaque, self-closing anchor. Its title, content, and caption are not included
@@ -235,7 +253,7 @@ Variable folios are represented structurally rather than as the text of a reusab
 
 ```json
 {
-  "format_version": 4,
+  "format_version": 5,
   "producer": {
     "name": "pdf-craft",
     "version": "2.0.0"
@@ -264,12 +282,12 @@ The top-level value must be a JSON object. Unlisted top-level fields are not all
 
 | Field | Type | Required | Meaning and constraints |
 | --- | --- | --- | --- |
-| `format_version` | integer | Yes | The canonical value is `4`; readers also accept legacy v1/v2/v3 archives. |
+| `format_version` | integer | Yes | The canonical value is `5`; v1–v4 inputs are migrated before business access. |
 | `producer` | object | Yes | Identifies the software that created the archive; must contain exactly `name` and `version` |
 | `created_at` | string or null | No | Archive creation time; a string must be a parseable ISO 8601 datetime |
 | `document` | object | Yes | Document-level metadata; must contain exactly the fields in the next section |
 
-The canonical `format_version` value is the JSON number `4`. Readers retain v1/v2/v3 support so existing extractions remain usable; unknown versions are rejected.
+The canonical `format_version` is the JSON number `5`. Readers validate and migrate v1–v4 inputs on private copies before translation or rendering; unknown versions are rejected.
 
 When pdf-craft writes an archive, `producer.name` is always `pdf-craft`, and `producer.version` is the installed pdf-craft package version. It falls back to `unknown` when the installed version cannot be determined. The current validator permits other producers, but both `name` and `version` must be non-empty strings.
 
@@ -578,7 +596,7 @@ points to a definition with the same ID in that chapter's `<references>`:
 
 The ID must have the exact form `<page_index>-<order>`, with both components parseable as integers. Here, `order` is the 1-based reference sequence assigned as pdf-craft extracts footnotes from that page; it is not a fragment's 0-based `source_order`.
 
-Every v3 reference definition contains exactly one textual `<mark>` and one `<flow>`. The mark preserves the footnote marker that appeared in the text, such as `1`, `*`, or `①`; its flow uses the same `<text>`, `<display-formula>`, and `<standalone-asset>` nodes as a chapter. Reference fragments retain their own `page_index`, `source_order`, and `bbox`.
+Every v3 reference definition contains exactly one `<mark>` and one `<flow>`. The mark preserves the footnote marker that appeared in the text, such as `1`, `*`, or `①`. An empty `<mark/>` explicitly represents a recognized note whose printed marker was not recovered; no visible label is invented. Its flow uses the same `<text>`, `<display-formula>`, and `<standalone-asset>` nodes as a chapter. Reference fragments retain their own `page_index`, `source_order`, and `bbox`.
 
 Every `<ref>` in chapter or reference-flow content must resolve to a definition in the same chapter or the chapter is invalid. A reference body may not nest another footnote `<ref>`. The canonical encoder writes only definitions that are actually referenced by chapter flow content, sorts them by `(page_index, order)`, and renumbers them uniformly during Markdown and EPUB rendering.
 
@@ -707,6 +725,21 @@ It cannot prove that the input PDF and extraction came from the same source file
 
 ## Version compatibility
 
-The current format version is `4`. The reader accepts canonical v4 archives and legacy `format_version: 1`, `2`, and `3` archives; unknown versions are rejected. v1/v2 chapters are normalized to the v3 flow schema when exported, while a v3 archive is upgraded without being interpreted as containing translation layers.
+The current format version is `5`. Input migrations normalize v1–v4 archives, including source chapters and existing translation layers, before any business operation. Exports always use v5; original archives are never rewritten.
 
 Applications that only need downstream rendering or translation should open the archive through a Craft façade so version and integrity checks run. A ZIP that can merely be extracted is not necessarily a usable PDFCraftExtraction.
+
+### Image-associated descriptions (v5)
+
+Image title and caption are the visible, independently translated fields. Image
+content is opaque source data: it is neither displayed nor translated, even if
+both explicit fields are absent. Table and formula content keep their semantics.
+New extraction writes image-associated prose directly to caption.
+
+Version migrations are the only historical compatibility boundary. For v4 and
+earlier, content-only images without title/caption move content to caption in
+both source chapters and corresponding translation layers. Existing explicit
+fields take precedence; extra content is not merged. Migration preserves asset
+and flow identities, coverage and mixed formulas, and does not modify the input.
+Current-version inputs never trigger this historical rule. Business consumers
+have no version/field-shape fallback and do not classify image pixels.

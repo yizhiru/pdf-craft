@@ -1,5 +1,7 @@
+# pylint: disable=protected-access
 from collections.abc import AsyncIterable, AsyncGenerator, Awaitable, Callable, Iterable, Iterator
 from contextlib import aclosing
+from collections import deque
 from dataclasses import dataclass
 from itertools import chain
 from typing import TypeVar
@@ -10,9 +12,10 @@ from tiktoken import Encoding
 
 from pdf_craft.transformer.xml_translator.segment import InlineSegment, TextSegment, search_inline_segments, search_text_segments
 from pdf_craft.runtime import invoke_callback
+from ...request_batch import ready_window
 from .callbacks import Callbacks
 from .concurrency import run_async_parameters, run_concurrency_async
-from .source_store import source_identity, rebind, NODE_KEY, ROOT_KEY, unit_owner, unit_key
+from .source_store import source_identity, rebind, NODE_KEY, ROOT_KEY
 from .score import ScoreSegment, expand_to_score_segments, truncate_score_segment
 
 _PAGE_INCISION = 0
@@ -34,6 +37,13 @@ class _EmptyElement:
     root: Element
 
 
+@dataclass
+class _Work:
+    """An independently accepted unit, with private optional context slots."""
+    segments: list[InlineSegment]
+    primary: list[bool]
+
+
 class XMLStreamMapper:
     def __init__(self, encoding: Encoding, max_group_score: int) -> None:
         self._encoding: Encoding = encoding
@@ -48,54 +58,75 @@ class XMLStreamMapper:
         on_mapping: Callable[[tuple[InlineSegment, list[TextSegment]]], object] | None = None,
         track_progress: bool = False,
         on_empty: Callable[[Element], object] | None = None,
+        *, ownership=None,
     ) -> AsyncGenerator[tuple[Element, list[InlineSegmentMapping]], None]:
         current_element: Element | None = None
         mapping_buffer: list[InlineSegmentMapping] = []
-        notifications = []
+        notifications = deque()
 
-        async def accepted(root, mappings):
-            rejected = {id(child) for node in root.iter() if node.get('__pdf_craft_missing') == '1'
-                        for child in node.iter()}
-            result = [(block, texts) for block, texts in mappings if id(block) not in rejected]
-            if on_mapping is not None:
-                for origin, texts, block in notifications:
-                    if id(block) not in rejected:
-                        await invoke_callback(on_mapping, (origin, texts))
-            notifications.clear()
-            return result
+        def rejected(root):
+            return {id(child) for node in root.iter() if node.get('__pdf_craft_missing') == '1'
+                    for child in node.iter()}
+
+        async def notify_ready(root, position):
+            while notifications and notifications[0][0] <= position:
+                _, origin, texts, block = notifications.popleft()
+                if id(block) not in rejected(root):
+                    await invoke_callback(on_mapping, (origin, texts))
+
+        def accepted(root, mappings):
+            missing = rejected(root)
+            return [(block, texts) for block, texts in mappings if id(block) not in missing]
 
 
-        async def execute(group: Group[_ResourcePayload] | _EmptyElement):
+        def units(group):
             if isinstance(group, _EmptyElement):
-                await invoke_callback(on_empty, group.root)
-                return ()
+                yield group
+                return
             head, body, tail = self._truncate_and_transform_group(group)
             head = [segment.clone() for segment in head]
             tail = [segment.clone() for segment in tail]
             for segment in head + tail:
                 setattr(segment, "_translation_context", True)
-            target_body = (await map(head + body + tail))[len(head) : len(head) + len(body)]
-            return zip(body, target_body, strict=False)
+            body_ids = {id(segment) for segment in body}
+            segments = head + body + tail
+            # Schedule and release semantic units, not entire mapper groups.
+            # In particular a later paragraph's repair must not hold an earlier
+            # accepted paragraph behind a chapter/group completion barrier.
+            groups = ownership.groups(segments) if ownership is not None else [segments]
+            for unit in groups:
+                primary = [id(segment) in body_ids for segment in unit]
+                if any(primary):
+                    yield _Work(unit, primary)
 
+        async def execute(work):
+            if isinstance(work, _EmptyElement):
+                await invoke_callback(on_empty, work.root)
+                return ()
+            mappings = await map(work.segments)
+            return [(origin, target) for origin, target, primary in
+                    zip(work.segments, mappings, work.primary, strict=True) if primary]
+
+        capacity = ready_window(window) if ownership is not None else window
         if isinstance(elements, AsyncIterable):
-            async def groups():
+            async def work_items():
                 try:
                     async for element in elements:
-                        yield_groups = self._split_into_serial_groups(
-                            (element,), callbacks, on_mapping is not None, track_progress, on_empty is not None,
-                        )
-                        for group in yield_groups:
-                            yield group
+                        for group in self._split_into_serial_groups(
+                            (element,), callbacks, on_mapping is not None, track_progress, on_empty is not None, ownership,
+                        ):
+                            for work in units(group):
+                                yield work
                 finally:
                     close = getattr(elements, "aclose", None)
                     if close is not None:
                         await close()
-            results = run_async_parameters(groups(), execute, window, preserve_sources=False)
+            results = run_async_parameters(work_items(), execute, capacity, preserve_sources=False)
         else:
-            results = run_concurrency_async(
-                self._split_into_serial_groups(elements, callbacks, on_mapping is not None, track_progress, on_empty is not None),
-                execute, window,
-            )
+            work_items_sync = (work for group in self._split_into_serial_groups(
+                elements, callbacks, on_mapping is not None, track_progress, on_empty is not None, ownership,
+            ) for work in units(group))
+            results = run_concurrency_async(work_items_sync, execute, capacity)
         async with aclosing(results):
             async for mapping_pairs in results:
                 for origin, target in mapping_pairs:
@@ -105,15 +136,16 @@ class XMLStreamMapper:
 
                     if source_identity(current_element) != source_identity(origin_element):
                         assert current_element is not None
-                        yield current_element, await accepted(current_element, mapping_buffer)
+                        yield current_element, accepted(current_element, mapping_buffer)
                         current_element = origin_element
                         mapping_buffer = []
 
-                    owner = unit_owner(origin)
+                    owner = ownership.unit(origin) if ownership is not None else origin.parent
                     if isinstance(elements, AsyncIterable):
                         owner = rebind(current_element, origin, owner)
                     assert owner is not None
-                    owner.set('__pdf_craft_unit', unit_key(owner))
+                    owner.set('__pdf_craft_unit', ownership.key(owner) if ownership is not None else
+                              owner.get(NODE_KEY) or str(id(owner)))
                     if target is None:
                         owner.set('__pdf_craft_missing', '1')
                     if target:
@@ -130,18 +162,20 @@ class XMLStreamMapper:
                         text_segments = list(callbacks.interrupt_translated_text_segments(text_segments))
                         if text_segments:
                             if on_mapping is not None:
-                                notifications.append((origin, text_segments, block_element))
+                                notifications.append((origin._notification_end, origin, text_segments, block_element))
                             mapping_buffer.append((block_element, text_segments))
+                    if on_mapping is not None:
+                        await notify_ready(current_element, origin._notification_index)
 
         if current_element is not None:
-            yield current_element, await accepted(current_element, mapping_buffer)
+            yield current_element, accepted(current_element, mapping_buffer)
 
     def _split_into_serial_groups(self, elements: Iterable[Element], callbacks: Callbacks,
                                   track_origins: bool = False, track_progress: bool = False,
-                                  include_empty: bool = False):
+                                  include_empty: bool = False, ownership=None):
         def generate():
             for element in elements:
-                resources = self._expand_to_resources(element, callbacks, track_origins, track_progress)
+                resources = self._expand_to_resources(element, callbacks, track_origins, track_progress, ownership)
                 first = next(resources, None)
                 if first is None:
                     if include_empty:
@@ -199,7 +233,7 @@ class XMLStreamMapper:
             [r.payload[0] for r in tail],
         )
 
-    def _expand_to_resources(self, element: Element, callbacks: Callbacks, track_origins: bool = False, track_progress: bool = False):
+    def _expand_to_resources(self, element: Element, callbacks: Callbacks, track_origins: bool = False, track_progress: bool = False, ownership=None):
         def expand(element: Element):
             # Weights belong to original blocks, before formula/context transport
             # projection. Never count temporary tokens or prompt context.
@@ -231,7 +265,21 @@ class XMLStreamMapper:
                 inline._progress_words = weight  # pylint: disable=protected-access
                 yield inline
 
-        inline_segment_generator = expand(element)
+        if track_origins:
+            # A platform owner can occur on both sides of nested blocks. Wait
+            # only for its own last piece (and any enclosing atomic owner),
+            # never for an unrelated sibling or a subsequent XML root.
+            inlines = list(expand(element))
+            last = {id(ownership.unit(inline) if ownership is not None else inline.parent): index
+                    for index, inline in enumerate(inlines)}
+            for index, inline in enumerate(inlines):
+                inline._notification_index = index  # pylint: disable=protected-access
+                inline._notification_end = max(  # pylint: disable=protected-access
+                    (last[id(parent)] for parent in inline.head.parent_stack if id(parent) in last),
+                    default=index)
+            inline_segment_generator = iter(inlines)
+        else:
+            inline_segment_generator = expand(element)
         start_incision = _PAGE_INCISION
         inline_segment = next(inline_segment_generator, None)
         if inline_segment is None:

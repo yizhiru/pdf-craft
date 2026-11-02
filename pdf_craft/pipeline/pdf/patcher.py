@@ -29,7 +29,10 @@ from ...runtime import IO_DOMAIN, QT_DOMAIN, temporary_directory
 from .error_policy import _process_error_policy_checker
 from .eraser import EraseOptions, EraseRectangle, RectangularEraser
 from .models import PDFReplacement, PDFReplacementRegion
-from .feed import ReplacementFeed
+from .feed import ReplacementFeed, _PreviewReplacement
+from .storage import append_windows, compress_streams, deduplicate_objects
+from .text_redaction import remove_masked_text
+from .original_base import OriginalVisualBaseCompiler
 from .text_layout import (
     FontResolution, PatchTextOptions, QTextParagraphFiller, WindowedParagraphPlanner, _contains_cjk,
 )
@@ -37,17 +40,17 @@ from .text_layout import (
 
 _LOGGER = logging.getLogger(__name__)
 from .visual_base import (
-    GhostscriptVisualBaseCompiler, extract_annotations, reattach_annotations,
+    extract_annotations, reattach_annotations,
     VisualBaseCompiler, write_annotation_free_copy,
 )
 
 
 class PDFPatcher:
-    """Replace OCR-backed regions over a non-interactive source visual base.
+    """Replace OCR-backed regions with mask-based source character removal.
 
     The eraser owns a locally sampled background-color rectangle overlay and
     the filler owns a separate Qt-generated PDF text overlay.  The original
-    page is first compiled to a font-free visual base. Interactive Annotation
+    page retains its fonts and graphics; characters touching erase masks are deleted. Interactive Annotation
     objects are restored only after both overlays are complete, while full-page
     visual Stamps are flattened below them.
     """
@@ -67,9 +70,9 @@ class PDFPatcher:
 
         ``pdf_handler`` renders source pages only to sample local background
         colors for erasure. ``visual_base_compiler`` is responsible for
-        removing the source page's interactive text semantics while preserving
-        its visual content.  It defaults to Ghostscript's local ``pdfwrite``
-        executable.
+        preparing original page content and flattening visual Stamps. The default
+        preserves source fonts and graphics; masked characters are then removed
+        before the erase and translation overlays are applied.
         """
         if options is not None and (font_name is not None or font_size is not None):
             raise ValueError("pass either options or legacy font_name/font_size arguments")
@@ -88,9 +91,8 @@ class PDFPatcher:
         self._filler = QTextParagraphFiller(options)
         self._async_pdf_handler = pdf_handler
         self._pdf_handler = _native_pdf_handler or DefaultPDFHandler()
-        self._visual_base_compiler = visual_base_compiler or GhostscriptVisualBaseCompiler()
+        self._visual_base_compiler = visual_base_compiler or OriginalVisualBaseCompiler()
         self.dpi = dpi
-        self._preserved_source_pages: set[int] = set()
         self._stream_pages: dict[int, int] = {}
         self._preview_path: Path | None = None
         self._replacement_feed: ReplacementFeed | None = None
@@ -127,7 +129,7 @@ class PDFPatcher:
         """Prepare and compile asynchronously, then isolate native Qt composition."""
         async with _process_error_policy_checker(error_policy) as worker_checker:
             if isinstance(replacements, ReplacementFeed):
-                has_replacements = await IO_DOMAIN.run(lambda: next(iter(replacements), None) is not None)
+                has_replacements = await IO_DOMAIN.run(lambda: replacements.first() is not None)
             else:
                 replacements = await IO_DOMAIN.run(tuple, replacements)
                 has_replacements = bool(replacements)
@@ -192,12 +194,18 @@ class PDFPatcher:
             reset_font_resolutions()
         self._failed_page_indexes = ()
         document_metadata = dict(document_metadata or {})
+        feed = getattr(self, '_replacement_feed', None)
         replacements = iter(replacements)
         try:
-            first_replacement = next(replacements)
+            if feed is not None and (feed.windows or feed.spans):
+                first_replacement = feed.first()
+                if first_replacement is None:
+                    raise StopIteration
+            else:
+                first_replacement = next(replacements)
         except StopIteration:
             # A pcex without translated coverage is an identity operation.
-            # Do not run Ghostscript or reconstruct its pages: copying keeps
+            # Do not compile a visual base or reconstruct its pages: copying keeps
             # all source fidelity and interaction exactly intact.
             if not document_metadata:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,7 +247,7 @@ class PDFPatcher:
                 target_page_indexes.update(pages)
                 if replacement.layout_ref not in {'heading', 'furniture', 'header', 'footer', 'title', 'sub_title'}:
                     primary_targets.add(tuple(pages))
-            failed_page_indexes: set[int] = set(self._preserved_source_pages)
+            failed_page_indexes: set[int] = set()
             patched_page_indexes: set[int] = set()
 
             def record_page_failure(page_index: int, error: Exception) -> None:
@@ -256,6 +264,9 @@ class PDFPatcher:
                 for page_index in pages:
                     target_page_indexes.add(page_index)
                     record_page_failure(page_index, error)
+                if isinstance(replacement, _PreviewReplacement) and self._preview_path is not None:
+                    from .feed import write_record
+                    write_record(self._preview_path / str(replacement.preview_index), None)
 
             streaming = isinstance(replacements, ReplacementFeed)
             def validated(values):
@@ -263,11 +274,6 @@ class PDFPatcher:
                     try:
                         pages = _replacement_pages_in_source(replacement, len(source_reader.pages))
                         record_targets(replacement, pages)
-                        if self._preserved_source_pages.intersection(pages):
-                            if self._preview_path is not None and getattr(replacement, 'preview_index', -1) >= 0:
-                                from .feed import write_record
-                                write_record(self._preview_path / str(replacement.preview_index), None)
-                            continue
                         self.validate(replacement, pages_count=len(source_reader.pages))
                         yield replacement
                     except Exception as error:
@@ -284,8 +290,6 @@ class PDFPatcher:
                         try:
                             pages = _replacement_pages_in_source(replacement, len(source_reader.pages))
                             record_targets(replacement, pages)
-                            if self._preserved_source_pages.intersection(pages):
-                                continue
                             self.validate(replacement, pages_count=len(source_reader.pages))
                             style = self.options.style_for(
                                 replacement.layout_ref, replacement.layout_level,
@@ -324,17 +328,48 @@ class PDFPatcher:
                     record_replacement_failure(replacement, error)
 
             planner = WindowedParagraphPlanner(self._filler, page_sizes, self.options)
-            for window in planner.plan(validated(replacements) if streaming else spooled_replacements(), on_window_error=on_window_error):
-                for index in range(next_page_index, window.first_page_index):
-                    writer.add_page(source_reader.pages[index - 1])
+            independent = isinstance(feed, ReplacementFeed) and bool(feed.windows or feed.spans)
+            def plans():
+                if isinstance(feed, ReplacementFeed) and feed.spans:
+                    from .incremental_layout import plan_ready_pages
+                    yield from plan_ready_pages(feed, self._filler, page_sizes, self.options, validated, on_window_error)
+                elif independent:
+                    assert isinstance(feed, ReplacementFeed)
+                    for batch in feed.ready_batches():
+                        # The planner remembers preceding body font sizes.
+                        # Independent windows have no such ordering dependency:
+                        # use only this window's body or the configured fallback.
+                        local_planner = WindowedParagraphPlanner(self._filler, page_sizes, self.options)
+                        yield from local_planner.plan(validated(batch), on_window_error=on_window_error)
+                else:
+                    yield from planner.plan(validated(replacements) if streaming else spooled_replacements(),
+                                            on_window_error=on_window_error)
+            composed = {}
+            for window in plans():
+                if independent:
+                    # Compose ready connected windows now, assemble PDF page
+                    # order later. Qt plans/raster data remain window-local.
+                    output = pypdf.PdfWriter()
+                else:
+                    output = writer
+                    for index in range(next_page_index, window.first_page_index):
+                        writer.add_page(source_reader.pages[index - 1], excluded_keys=("/Annots",))
                 self._compose_window(
-                    pypdf, canvas, source_path, source_reader, reader, writer, root,
+                    pypdf, canvas, source_path, source_reader, reader, output, root,
                     page_sizes, window, target_page_indexes, error_policy, failed_page_indexes,
                     patched_page_indexes, record_page_failure,
                 )
+                if independent:
+                    path = root / f'composed-{window.first_page_index}.pdf'
+                    self._write_output(output, path)
+                    for offset, index in enumerate(range(window.first_page_index, window.last_page_index + 1)):
+                        composed[index] = path, offset
                 next_page_index = window.last_page_index + 1
-            for index in range(next_page_index, len(reader.pages) + 1):
-                writer.add_page(source_reader.pages[index - 1])
+            if independent:
+                append_windows(writer, composed, source_reader)
+            else:
+                for index in range(next_page_index, len(reader.pages) + 1):
+                    writer.add_page(source_reader.pages[index - 1], excluded_keys=("/Annots",))
             self._failed_page_indexes = tuple(sorted(failed_page_indexes))
             # A paragraph is accepted only if all of its pages survived. Small
             # auxiliary successes must never conceal total primary failure.
@@ -361,6 +396,8 @@ class PDFPatcher:
 
     @staticmethod
     def _write_output(writer, target_path: Path) -> None:
+        compress_streams(writer)
+        deduplicate_objects(writer)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=target_path.parent, suffix=".pdf", delete=False) as output:
             temporary_path = Path(output.name)
@@ -390,13 +427,13 @@ class PDFPatcher:
     def _validate_visual_base(reader, page_sizes: dict[int, tuple[float, float]]) -> None:
         """Reject a broken external conversion before any output is written."""
         if len(reader.pages) != len(page_sizes):
-            raise RuntimeError("Ghostscript visual base page count differs from the source PDF")
+            raise RuntimeError("Visual base page count differs from the source PDF")
         for index, page in enumerate(reader.pages, 1):
             width, height = float(page.mediabox.width), float(page.mediabox.height)
             source_width, source_height = page_sizes[index]
             if (width, height) != (source_width, source_height):
                 raise RuntimeError(
-                    f"Ghostscript visual base page {index} size differs from the source PDF"
+                    f"Visual base page {index} size differs from the source PDF"
                 )
 
     def _compose_window(
@@ -412,17 +449,23 @@ class PDFPatcher:
         preview = None
         if getattr(self, '_preview_path', None) is not None:
             from .preview import WindowPreview
-            preview = WindowPreview(root, window, self._filler, page_sizes)
+            feed = getattr(self, '_replacement_feed', None)
+            preview = WindowPreview(root, window, self._filler, page_sizes,
+                                    incremental=isinstance(feed, ReplacementFeed) and bool(feed.spans))
         try:
             for index in range(window.first_page_index, window.last_page_index + 1):
                 if index not in target_page_indexes:
-                    writer.add_page(source_reader.pages[index - 1])
+                    writer.add_page(source_reader.pages[index - 1], excluded_keys=("/Annots",))
                     continue
                 if index in failed_page_indexes:
-                    writer.add_page(source_reader.pages[index - 1])
+                    writer.add_page(source_reader.pages[index - 1], excluded_keys=("/Annots",))
                     continue
                 try:
-                    page = reader.pages[index - 1]
+                    # Keep merged content out of the long-lived visual reader.
+                    # A page-local writer also makes pypdf merge/replace operate
+                    # on writer-owned objects rather than deprecated reader edits.
+                    page_writer = pypdf.PdfWriter()
+                    page = page_writer.add_page(reader.pages[index - 1])
                     page_width, page_height = page_sizes[index]
                     contributions = tuple(window.page_contributions(index))
                     page_regions = tuple(
@@ -436,6 +479,7 @@ class PDFPatcher:
                         document, index, page_regions, page_sizes,
                     )
                     if page_erasures:
+                        remove_masked_text(page_writer, page, page_erasures, page_height)
                         erasure_path = root / f"erase-{index}.pdf"
                         self._write_erasure_overlay(canvas, erasure_path, page_width, page_height, page_erasures)
                         page.merge_page(pypdf.PdfReader(str(erasure_path)).pages[0])
@@ -459,7 +503,9 @@ class PDFPatcher:
                                         formula.x, page_height - formula.baseline - formula.descent,
                                     ),
                                 )
+                    compress_streams(page_writer)
                     writer.add_page(page)
+                    writer.reset_translation(page.indirect_reference)
                     patched_page_indexes.add(index)
                     if preview is not None:
                         preview.page(index, contributions, page_erasures)
@@ -468,12 +514,12 @@ class PDFPatcher:
                         if any(region.page_index == index for region in summary.replacement.source_regions())), stage="page_compose"):
                         raise
                     record_page_failure(index, error)
-                    writer.add_page(source_reader.pages[index - 1])
+                    writer.add_page(source_reader.pages[index - 1], excluded_keys=("/Annots",))
             if preview is not None:
                 from .feed import write_record
                 assert self._preview_path is not None
                 for number, channel, content in preview.contents(failed_page_indexes):
-                    write_record(self._preview_path / str(number), (channel, content))
+                    write_record(self._preview_path / str(number), None if content is None else (channel, content))
         finally:
             if preview is not None:
                 preview.close()

@@ -172,12 +172,13 @@ class ExtractionRecoveryTests(IsolatedAsyncioTestCase):
         options = ExtractionOptions(includes_furniture=False, on_body=callback)
         if stage == "prepare":
             from dataclasses import replace
-            from pdf_craft import JEV, LLM, FootnoteOptions, FootnoteRefinement, ConcurrentExecutor, FixedCapacity
-            options = replace(options, footnotes=FootnoteOptions(FootnoteRefinement(
+            from pdf_craft import JEV, LLM, Refinement, ConcurrentExecutor, FixedCapacity
+            options = replace(options, footnotes=True, refinement=Refinement(
                 JEV(key='unused'), LLM(key='unused', model='unused', url='https://unused.invalid', token_encoding='o200k_base'),
-                executor=ConcurrentExecutor(FixedCapacity(1)))))
-        target = 'pdf_craft.transform.prepare_chapter_analysis' if stage == "prepare" else 'pdf_craft.transform.generate_chapter_files'
-        with patch(target, side_effect=error):
+                executor=ConcurrentExecutor(FixedCapacity(1))))
+        target = 'pdf_craft.extractor.refinement._project_window' if stage == "prepare" else 'pdf_craft.transform.generate_chapter_files'
+        with patch(target) as mocked:
+            mocked.side_effect = error
             return await AsyncPDFCraft.from_engine(engine).extract_pdf(
                 root / 'source.pdf', root / 'book.pcex',
                 options,
@@ -222,7 +223,8 @@ class ExtractionRecoveryTests(IsolatedAsyncioTestCase):
             decisions = []
             with self.assertRaisesRegex(ValueError, 'user callback'):
                 await self.extract(Path(directory), error_policy=lambda ctx: decisions.append(ctx) or True, callback=callback)
-            self.assertFalse(decisions)
+            # Primary delivery aborts before finalization/recovery is attempted.
+            self.assertEqual(decisions, [])
 
     async def test_all_late_downgrades_fail_instead_of_claiming_ocr_success(self):
         with TemporaryDirectory() as directory:
@@ -262,13 +264,11 @@ class ExtractionRecoveryTests(IsolatedAsyncioTestCase):
     async def test_final_storage_failure_is_not_another_recovery_attempt(self):
         with TemporaryDirectory() as directory:
             decisions = []
-            import shutil
-            original_copy = shutil.copyfile
-            def copy(source, destination):
+            def save(source, destination):
                 if Path(destination).parent == Path(directory) / 'analysis/extraction/chapters':
                     raise OSError('cannot publish recovered chapters')
-                return original_copy(source, destination)
-            with patch('shutil.copyfile', side_effect=copy):
+                return save_xml(source, destination)
+            with patch('pdf_craft.extractor.commit.save_xml', side_effect=save):
                 with self.assertRaisesRegex(OSError, 'cannot publish'):
                     await self.extract(Path(directory), error_policy=lambda ctx: decisions.append(ctx) or True)
             self.assertEqual(len(decisions), 1)
@@ -296,8 +296,10 @@ class ExtractionRecoveryTests(IsolatedAsyncioTestCase):
                 return await recover_chapters(draft, RecoveryOCR(), PageStructureError('invalid connection', 2),
                                               destination, analyses=analyses, aborted=lambda: False)
             output = await recover_once(root / 'recovered', error_policy=lambda ctx: decisions.append(ctx) or True)
-            chapter = decode_chapter(parse(output.chapters / 'chapter_head.xml').getroot())
-            self.assertEqual([type(item) for item in chapter.flow_items], [StandaloneAsset, StandaloneAsset, TextFlowItem])
+            from pdf_craft.document.content import chapter_paths
+            items = [item for path in chapter_paths(output.chapters)
+                     for item in decode_chapter(parse(path).getroot()).flow_items]
+            self.assertEqual([type(item) for item in items], [StandaloneAsset, StandaloneAsset, TextFlowItem])
             self.assertEqual({value.page_indexes[0] for value in decisions[0].affected}, {1, 2})
             self.assertEqual(decisions[0].targets[0].page_indexes, (2,))
             (pages_path / 'page_3.failed').touch()

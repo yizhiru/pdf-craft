@@ -21,9 +21,9 @@
 目标语言只是层的元数据，同一种语言可以有多个 ID。根级 `translation.xml` 仍是旧式或内部物化
 译文视图的覆盖记录，不代表 v4 中可供渲染选择的持久化译文层。
 
-PCEX 格式版本以已经发布的 Git tag 为兼容基线，不随开发期间的中间 commit 逐次递增。只有准备
-新版本且格式相对上一个已发布版本发生 schema 变化时，才评估是否增加 `format_version`。当前 v4
-相对 `v2.3.1` 的 v3 增加了可叠加 translation layer；读取器继续接受 v1/v2/v3。
+PCEX 当前格式为 v5，v4→v5 明确图片说明使用 caption。字段契约改变必须升级格式版本，
+并通过 [PCEX Migration 边界](pcex-migrations.md) 集中转换旧版本；业务只消费当前格式。
+旧归档在物化副本上迁移，不修改原文件；源章节和已有译文层同步转换。
 
 PCEX chapter 的阅读流使用 `FlowItem`：`TextFlowItem` 是作者意义的正文/标题段，包含保留
 来源 bbox 的 `SourceTextFragment`，并可在 fragment 之间嵌入图片/表格 `SourceAsset`。
@@ -66,7 +66,7 @@ analysis/OCR 缓存。
 - `AnchoredContentExtractionTransformer`、`AnchoredContentTransformer`、`AnchoredContentXMLTransformer`
 - `predownload_models`
 - `LLM`
-- `JEV`、`FootnoteOptions`、`FootnoteRefinement`
+- `JEV`、`Refinement`
 - `DeepSeekOCRLocalConfig`、`DeepSeekOCR2LocalConfig`、`UnlimitedOCRLocalConfig`
 - `DeepSeekOCRVendorConfig`、`DeepSeekOCR2VendorConfig`、`UnlimitedOCRVendorConfig`
 - `AsyncPDFHandler`、`AsyncPDFDocument`
@@ -82,6 +82,18 @@ analysis/OCR 缓存。
 - `pdf_craft/llm/` 负责增强目录分析所需的可选 LLM 调用。核心转换应保持不依赖该增强能力也可使用。
 - `pdf_craft/common/` 负责可复用的文件系统、XML、资源和统计辅助逻辑。
 
+## 翻译请求打包边界
+
+PCEX 和原生 EPUB 的首阶段翻译与 fill 共用 `transformer/request_batch.py`。
+内容/章节身份、canonical 验收单元与请求批次是三个独立边界；批次只携带显式临时 ID，
+不能改变持久化章节来迁就请求。批次收集使用独立的有界内容就绪窗口，
+默认 window=1 也能跨章节组包；window 保留请求并发上限，实际网络并发还受
+原来的共享 executor 限制。
+请求共享公共 system 指令，单元只携带私有文本/模板/历史。mapper 逐单元调度及归还结果，
+单元修复预算、采纳和来源定位保留在原链路中；成功单元不随同批失败单元重试，
+前面的已验收单元不等待后面的独立单元修复。具体预算、日志/usage 语义和离线实验入口见
+[翻译请求打包验证](../docs/verification/translation-request-batches.md)。
+
 ## 外部包边界
 
 `doc-page-extractor` 和 `epub-generator` 是被 pin 住的运行时依赖。它们内部的问题通常应在各自仓库修复，再通过版本升级或明确的本地联调引入。本仓库 `scripts/` 下的同步脚本会覆盖 `.venv` 中已安装的依赖源码；这些脚本只是手动本地联调辅助，不是普通项目 setup。
@@ -92,9 +104,16 @@ pdf-craft 对外只暴露自己的 OCR 配置对象，不暴露 `doc-page-extrac
 
 ## PDF 后端边界
 
-只读页数、几何、元信息、文字和渲染统一由 Poppler 负责；出版标签通过 GLib 公开 API
-读取，标签树是否显式存在仅通过 pypdf 读取 catalog 判断，不扫描页面。该可选元数据读取
-沿用原有不可用时返回空标签的行为。pypdf 另用于 PDF 对象编辑/写入及独立编辑断言。
+纯读取的页数、几何、元信息、文字提取和渲染统一由 Poppler 负责，不因纯读取需求引入
+pypdf。出版标签通过 GLib 公开 API 读取；既有 catalog 标签树存在性判断是窄范围例外，
+只读 catalog、不扫描页面，不可用时仍返回空标签。
+
+PDF 编辑/写回及其必要辅助步骤可以使用 pypdf 和确有必要的编辑辅助组件，包括字体、
+字符编码、内容流读取及独立编辑断言。当前 pdfminer 仅用于回填字符删除的字体/CMap/
+文字状态解释，pypdf 执行内容流改写；不能把它扩散到前面的页数、OCR、提取或渲染路径。
+这是按具体操作职责划分，不是禁止编辑器读取被编辑对象。选择这一边界是为了既保留原有
+字体与图形、控制文件体积，又不迫使库新增 Poppler 原生编辑适配器。解释器能力缺口仍须
+用回归修复，不能通过更换职责说明掩盖错误；不增加自动编辑断言或前置门禁。
 `pdf/backend.py` 只传递嵌套操作的 Poppler 工具目录，不验证输入。转换流程没有自动完整性
 门禁；`assertions.py` 提供四个用户主动调用、成功 None/失败原异常的阻塞断言。
 EPUB 输入解析在 `pipeline/epub/adapter/`，断言与翻译共享章节读取器；epub-generator

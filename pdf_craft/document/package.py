@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -16,11 +16,13 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 from epub_generator import BookMeta
 
-from ..common import indent, save_xml
+from .furniture import section_identity, coverage_identity
+from .migrations import CURRENT_VERSION, migrate_workspace
+from ..common import indent, save_xml, safe_text
 from ..runtime import IO_DOMAIN, run_atomic_cancellable
 
 
-FORMAT_VERSION = 4
+FORMAT_VERSION = CURRENT_VERSION
 EXTRACTION_SUFFIX = ".pcex"
 _MANIFEST_FIELDS = {"format_version", "producer", "created_at", "document"}
 _DOCUMENT_FIELDS_V1 = {
@@ -52,6 +54,9 @@ class DocumentAuthor:
     original_name: str | None = None
     nationality: str | None = None
 
+    def __post_init__(self) -> None:
+        _accept_metadata_text(self)
+
 
 @dataclass(frozen=True)
 class DocumentMetadata:
@@ -71,6 +76,35 @@ class DocumentMetadata:
     rights: str | None = None
     modified: datetime | None = None
     language: str | None = None
+
+    def __post_init__(self) -> None:
+        _accept_metadata_text(self)
+
+
+def _accept_metadata_text(metadata: DocumentAuthor | DocumentMetadata) -> None:
+    for field in fields(metadata):
+        value = getattr(metadata, field.name)
+        if isinstance(value, str):
+            object.__setattr__(metadata, field.name, safe_text(value))
+        elif isinstance(value, tuple):
+            object.__setattr__(metadata, field.name, tuple(
+                safe_text(item) if isinstance(item, str) else item for item in value
+            ))
+
+
+def accept_metadata(value: Any) -> Any:
+    """Accept text values from external PCEX JSON without changing its schema.
+
+    Only pass bibliographic metadata here, never content identities or XML.
+    Keeping the JSON shape preserves legacy authors and partial overlays.
+    """
+    if isinstance(value, str):
+        return safe_text(value)
+    if isinstance(value, list):
+        return [accept_metadata(item) for item in value]
+    if isinstance(value, dict):
+        return {key: accept_metadata(item) for key, item in value.items()}
+    return value
 
 
 @dataclass(frozen=True)
@@ -124,7 +158,18 @@ class _WorkspaceStorage:
 
     @contextmanager
     def materialize(self) -> Iterator[ExtractionPaths]:
-        yield ExtractionPaths.at(self.root)
+        paths = ExtractionPaths.at(self.root)
+        if _read_manifest(paths.manifest)['format_version'] == FORMAT_VERSION:
+            yield paths
+        else:
+            # Internal historical workspaces get the same boundary guarantee as
+            # archives, without rewriting the caller's source directory.
+            _validate_workspace(paths)  # Copying must not hide invalid symlinks.
+            import shutil
+            with TemporaryDirectory(prefix="pdf-craft-migration-") as directory:
+                shutil.copytree(self.root, directory, dirs_exist_ok=True)
+                migrate_workspace(Path(directory))
+                yield ExtractionPaths.at(Path(directory))
 
 
 class _ArchiveStorage:
@@ -138,6 +183,7 @@ class _ArchiveStorage:
         with TemporaryDirectory(prefix="pdf-craft-extraction-") as directory:
             paths = ExtractionPaths.at(Path(directory))
             _extract_archive(self.path, paths.root)
+            migrate_workspace(paths.root)
             _validate_workspace(paths)
             yield paths
 
@@ -310,7 +356,7 @@ def write_manifest(
             "subjects": list(metadata.subjects),
             "rights": metadata.rights,
             "modified": modified,
-            "language": language if language is not None else metadata.language,
+            "language": safe_text(language) if language is not None else metadata.language,
         },
     }
     path = ExtractionPaths.at(root).manifest
@@ -472,8 +518,8 @@ def _validate_workspace(paths: ExtractionPaths, *, require_toc: bool = False) ->
             paths.translation, paths.furnitures, narrative_identities, anchored_identities,
         )
     translations = _read_translation_index(paths.translations)
-    if translations and manifest["format_version"] != FORMAT_VERSION:
-        raise ValueError("translation layers require PCEX format version 4")
+    if translations and manifest["format_version"] < 4:
+        raise ValueError("translation layers require PCEX format version 4 or newer")
     for translation in translations:
         _validate_translation_layer(
             paths, translation, page_sizes, toc_ids, chapter_structures,
@@ -491,7 +537,7 @@ def _read_manifest(path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict) or set(payload) - _MANIFEST_FIELDS:
         raise ValueError("manifest.json contains unsupported fields")
     format_version = payload.get("format_version")
-    if format_version not in {1, 2, 3, FORMAT_VERSION}:
+    if format_version not in {1, 2, 3, 4, FORMAT_VERSION}:
         raise ValueError("unsupported PDFCraftExtraction format version")
     producer = payload.get("producer")
     if not isinstance(producer, dict) or set(producer) != {"name", "version"} or not all(
@@ -532,7 +578,7 @@ def _read_manifest(path: Path) -> dict[str, Any]:
             datetime.fromisoformat(document["modified"])
         except ValueError as error:
             raise ValueError("manifest.json document.modified must be ISO 8601") from error
-    payload["document"] = document
+    payload["document"] = accept_metadata(document)
     return payload
 
 
@@ -625,7 +671,17 @@ def _validate_furnitures(
     page_sizes: dict[int, tuple[int, int]],
     toc_ids: set[int],
 ) -> None:
-    root = _require_xml_root(path, "furnitures")
+    from .validation import FurnitureValidationError
+    try:
+        _check_furnitures(path, page_sizes, toc_ids)
+    except (ValueError, ElementTree.ParseError) as error:
+        raise FurnitureValidationError(str(error)) from error
+
+
+def _check_furnitures(path: Path, page_sizes: dict[int, tuple[int, int]], toc_ids: set[int]) -> None:
+    root = ElementTree.parse(path).getroot()
+    if root.tag != "furnitures":
+        raise ValueError("furnitures.xml root must be <furnitures>")
     if list(root.tag for root in root) != ["patterns", "pages"]:
         raise ValueError("furnitures.xml must contain patterns and pages")
     pattern_ids: set[str] = set()
@@ -686,11 +742,14 @@ def _validate_furnitures(
             if section.tag != "section" or "det" not in section.attrib:
                 raise ValueError("furnitures.xml has invalid section")
             _validate_bbox(section.attrib["det"], page_sizes[index], path.name)
-            section_identity = (index, section.attrib["det"])
-            if section_identity in sections:
+            identity = (index, section_identity(section))
+            section_id = section.get("id")
+            if section_id is not None and re.fullmatch(r"[1-9][0-9]*", section_id) is None:
+                raise ValueError("furnitures.xml has invalid section id")
+            if identity in sections:
                 raise ValueError("furnitures.xml has duplicate section identity")
-            sections.add(section_identity)
-            if set(section.attrib).issubset({"det", "toc_id"}):
+            sections.add(identity)
+            if set(section.attrib).issubset({"id", "det", "toc_id"}):
                 toc_id = section.get("toc_id")
                 if not _valid_toc_id(toc_id, toc_ids):
                     raise ValueError("furnitures.xml has invalid section toc_id")
@@ -939,7 +998,7 @@ def _validate_translation(
             for position in pattern
         }
         sections = {
-            (page.get("index", ""), section.get("det", ""))
+            (page.get("index", ""), section_identity(section), section.get("det", ""))
             for page in furniture_root.find("pages") or []
             for section in page
             if not list(section)
@@ -955,10 +1014,14 @@ def _validate_translation(
                     raise ValueError("translation.xml references an invalid furniture position")
                 seen_positions.add(identity)
             elif entry.tag == "section":
-                if set(entry.attrib) != {"page_index", "det", "state"}:
+                if set(entry.attrib) not in ({"page_index", "det", "state"},
+                                            {"page_index", "det", "section_id", "state"}):
                     raise ValueError("translation.xml has invalid furniture section")
-                identity = (entry.get("page_index", ""), entry.get("det", ""))
-                if identity not in sections or identity in seen_sections:
+                if "section_id" in entry.attrib and re.fullmatch(r"[1-9][0-9]*", entry.get("section_id", "")) is None:
+                    raise ValueError("translation.xml has invalid furniture section id")
+                identity = (entry.get("page_index", ""), coverage_identity(entry))
+                reference = (*identity, entry.get("det", ""))
+                if reference not in sections or identity in seen_sections:
                     raise ValueError("translation.xml references an invalid furniture section")
                 seen_sections.add(identity)
             else:
@@ -1060,9 +1123,6 @@ def _translation_members(root: Path) -> Iterator[tuple[Path, str]]:
 
 
 def _write_archive(paths: ExtractionPaths, target: Path) -> None:
-    manifest = _read_manifest(paths.manifest)
-    legacy_chapters = manifest["format_version"] in {1, 2}
-    legacy_manifest = manifest["format_version"] in {1, 2, 3}
     members: list[tuple[Path, str]] = [
         (paths.pages, "pages.xml"),
     ]
@@ -1089,62 +1149,13 @@ def _write_archive(paths: ExtractionPaths, target: Path) -> None:
                 for info in _read_translation_index(paths.translations):
                     archive.writestr(f"translations/{info.id}/", b"")
                     archive.writestr(f"translations/{info.id}/chapters/", b"")
-            if legacy_manifest:
-                archive.writestr(
-                    "manifest.json",
-                    json.dumps(_v3_manifest(manifest), ensure_ascii=False, indent=2).encode(),
-                )
-            else:
-                archive.write(paths.manifest, "manifest.json")
+            archive.write(paths.manifest, "manifest.json")
             for source, member in members:
-                if legacy_chapters and member.startswith("chapters/"):
-                    archive.writestr(member, _v3_chapter_xml(source))
-                else:
-                    archive.write(source, member)
+                archive.write(source, member)
         temporary_path.replace(target)
     except Exception:
         temporary_path.unlink(missing_ok=True)
         raise
-
-
-def _v3_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a validated v1/v2 manifest at the public export boundary."""
-    document = manifest["document"]
-    raw_authors = document.get("authors", [])
-    authors = (
-        [{"name": author, "original_name": None, "nationality": None} for author in raw_authors]
-        if manifest["format_version"] == 1 else raw_authors
-    )
-    return {
-        "format_version": FORMAT_VERSION,
-        "producer": manifest["producer"],
-        "created_at": manifest.get("created_at"),
-        "document": {
-            "title": document.get("title"),
-            "original_title": document.get("original_title"),
-            "description": document.get("description"),
-            "publisher": document.get("publisher"),
-            "isbn": document.get("isbn"),
-            "authors": authors,
-            "editors": document.get("editors", []),
-            "translators": document.get("translators", []),
-            "publication_date": document.get("publication_date"),
-            "edition": document.get("edition"),
-            "subjects": document.get("subjects", []),
-            "rights": document.get("rights"),
-            "modified": document.get("modified"),
-            "language": document.get("language"),
-        },
-    }
-
-
-def _v3_chapter_xml(path: Path) -> bytes:
-    """Decode a legacy chapter and serialize its canonical v3 FlowItem form."""
-    from ..extractor.chapter.chapter import decode as decode_chapter, encode as encode_chapter
-
-    root = _require_xml_root(path, "chapter")
-    chapter = decode_chapter(root, allow_legacy=True)
-    return ElementTree.tostring(encode_chapter(chapter), encoding="utf-8", xml_declaration=True)
 
 
 def _extract_archive(archive_path: Path, target: Path) -> None:

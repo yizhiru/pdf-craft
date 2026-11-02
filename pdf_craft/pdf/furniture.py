@@ -1,9 +1,10 @@
 """Native PDF PageFurniture extraction and compact XML serialization.
 
-The OCR cache tells us which rendered regions already belong to the document
-flow. Poppler supplies the complementary native-text geometry. Everything in
-this module is deliberately an extraction concern: only the compact,
-translation-facing ``furnitures.xml`` leaves this module.
+The adopted page projection owns final occupancy, including deliberately
+excluded regions that must not be recovered as furniture. Raw OCR classifications
+must not decide final occupancy. Poppler supplies the complementary native-text
+geometry. Only the compact, translation-facing ``furnitures.xml`` leaves this
+extraction module.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from xml.etree import ElementTree as ET
 
 from ..runtime import run_subprocess_sync
 
-from ..common import indent, save_xml
+from ..common import indent, save_xml, safe_text
 from ..extractor.toc.types import TocInfo, iter_toc
 from ..extractor.toc.text import normalize_text
 from .types import decode as decode_page
@@ -96,7 +97,7 @@ def extract_furnitures(
     native_pdf_text: bytes | None = None,
     native_pdf_text_prepared: bool = False,
 ) -> ET.Element:
-    """Extract native text not covered by OCR flow boxes.
+    """Extract native text not covered by adopted or explicitly excluded boxes.
 
     Image-only pages have no Poppler text lines, so scanned pages naturally
     produce no furniture. ``dpi`` remains part of the internal API for
@@ -158,8 +159,8 @@ def extract_furnitures(
     pages_el = ET.SubElement(root, "pages")
     for page_index, sections in sorted(pages.items()):
         page_el = ET.SubElement(pages_el, "page", {"index": str(page_index)})
-        for section in sections:
-            attributes = {"det": ",".join(map(str, section.det))}
+        for section_id, section in enumerate(sections, 1):
+            attributes = {"id": str(section_id), "det": ",".join(map(str, section.det))}
             if section.toc_id is not None:
                 attributes["toc_id"] = str(section.toc_id)
             section_el = ET.SubElement(page_el, "section", attributes)
@@ -336,13 +337,19 @@ def _native_pages(
                 "-bbox-layout", str(pdf_path), "-",
                 aborted=aborted,
             )
-        root = ET.fromstring(stdout.decode("utf-8"))
+        # Poppler can include unfiltered PDF metadata in the XHTML head.
+        root = ET.fromstring(safe_text(stdout.decode("utf-8")))
     except (FileNotFoundError, RuntimeError, ET.ParseError):
         # Furniture is optional. A PDF page remains usable if Poppler cannot
         # provide native geometry, just as a scanned page has no such output.
         return {index: [] for index in sorted(available_pages)}
 
     result: dict[int, list[FurnitureSection]] = {}
+    visible = _visible_text_boxes(pdf_path, aborted)
+    if visible is None:
+        # Unverified hidden OCR must not become new visible text. Furniture is
+        # optional; preserve the PDF background when visibility is unavailable.
+        return {index: [] for index in sorted(available_pages)}
     page_elements = [element for element in root.iter() if _local_name(element.tag) == "page"]
     for page_index, page_el in enumerate(page_elements, 1):
         if available_pages and page_index not in available_pages:
@@ -363,12 +370,63 @@ def _native_pages(
         x_scale, y_scale = target_width / source_width, target_height / source_height
         sections: list[FurnitureSection] = []
         for line in (element for element in page_el.iter() if _local_name(element.tag) == "line"):
+            line = _visible_line(line, visible.get(page_index, ()), source_width, source_height)
+            if line is None:
+                continue
             section = _section_from_poppler_line(
                 line, page_index, x_scale, y_scale, target_width, target_height
             )
             if section is not None:
                 sections.append(section)
         result[page_index] = sections
+    return result
+
+
+def _visible_text_boxes(pdf_path, aborted):
+    """Poppler's HTML exporter omits invisible OCR text unless -hidden is set.
+
+    pdftotext alone exposes that search layer as if it were page furniture.
+    Use its exact word geometry only where Poppler also finds visible text;
+    the source image remains untouched everywhere else.
+    """
+    from .poppler import PopplerDocument
+    from .backend import current_poppler_path
+    try:
+        stdout, _ = run_subprocess_sync(
+            PopplerDocument(pdf_path, current_poppler_path()).command('pdftohtml'),
+            '-xml', '-stdout', '-i', '-zoom', '1', '-noroundcoord', str(pdf_path), aborted=aborted)
+        root = ET.fromstring(safe_text(stdout.decode("utf-8")))
+        result = {}
+        for page in root.findall('page'):
+            width, height = float(page.attrib['width']), float(page.attrib['height'])
+            boxes = []
+            for text in page.findall('text'):
+                left, top = float(text.attrib['left']), float(text.attrib['top'])
+                right, bottom = left+float(text.attrib['width']), top+float(text.attrib['height'])
+                boxes.append((left/width, top/height, right/width, bottom/height))
+            result[int(page.attrib['number'])] = boxes
+        return result
+    except (FileNotFoundError, RuntimeError, ET.ParseError, KeyError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _visible_line(line, boxes, width, height):
+    words = []
+    for word in line:
+        if _local_name(word.tag) != 'word':
+            continue
+        left, top, right, bottom = (float(word.attrib[key]) for key in ('xMin', 'yMin', 'xMax', 'yMax'))
+        area = max(1e-9, (right-left)*(bottom-top))
+        if any(max(0, min(right, x2*width)-max(left, x1*width))*
+               max(0, min(bottom, y2*height)-max(top, y1*height))/area >= .5
+               for x1,y1,x2,y2 in boxes):
+            words.append(word)
+    if not words:
+        return None
+    result = ET.Element(line.tag)
+    for key, choose in (('xMin', min), ('yMin', min), ('xMax', max), ('yMax', max)):
+        result.set(key, str(choose(float(word.attrib[key]) for word in words)))
+    result.extend(words)
     return result
 
 
@@ -447,6 +505,8 @@ def _read_ocr_boxes(path: Path) -> list[_Box]:
         return []
     boxes: list[_Box] = []
     for layout in root.iter("layout"):
+        # ignored means deliberately excluded, not unseen. Its geometry still
+        # blocks complementary native-text recovery, without emitting content.
         raw = layout.get("det")
         if raw is None:
             continue

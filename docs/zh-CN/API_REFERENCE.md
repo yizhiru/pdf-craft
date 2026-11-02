@@ -198,7 +198,8 @@ ExtractionOptions(
     max_ocr_tokens=None,
     max_ocr_output_tokens=None,
     includes_cover=False,
-    footnotes=None,
+    footnotes=False,
+    refinement=None,
     includes_furniture=True,
     extract_book_metadata=False,
     metadata_llm=None,
@@ -219,15 +220,13 @@ ExtractionOptions(
 `toc_llm` 是可选的目录层级分析
 LLM，不是 OCR 配置，也不承担 `XMLTranslator` 的正文翻译职责。
 
-`footnotes` 表示脚注处理档位：`None` 完全关闭，`FootnoteOptions()` 使用传统算法，配置
-`FootnoteRefinement` 后再由 JEV 筛选低置信页并交给 LLM 矫正。凭据与模型配置和 `LLM`
-一样由调用方显式传入：
+`footnotes: bool = False` 控制是否提取脚注；`refinement: Refinement | None = None`
+独立控制页面精校。`Refinement` 必须同时提供 JEV、LLM 及显式执行器，不支持只配置其中一个。
 
 ```python
 from pdf_craft import (
     ExtractionOptions,
-    FootnoteOptions,
-    FootnoteRefinement,
+    Refinement,
     JEV,
     LLM,
     ConcurrentExecutor,
@@ -237,20 +236,56 @@ from pdf_craft import (
 executor = ConcurrentExecutor(FixedCapacity(4))
 
 options = ExtractionOptions(
-    footnotes=FootnoteOptions(
-        refinement=FootnoteRefinement(
-            jev=JEV(key="...", model="jev-latest"),
-            llm=LLM("...", "https://example.com/v1", "model", "o200k_base"),
-            executor=executor,
-        ),
+    footnotes=True,
+    refinement=Refinement(
+        jev=JEV(key="...", model="jev-latest"),
+        llm=LLM("...", "https://example.com/v1", "model", "o200k_base"),
+        executor=executor,
     ),
 )
 ```
 
-传统算法仍先完整生成可逆的 PageAnalysis；JEV 只负责筛选低置信页，LLM 返回的完整目标页必须通过
-schema、layout 不可变性、citation/ref 一一对应和 gap 等确定性约束，之后才继续组装 FlowItem。
+初级页及相邻初级输入就绪后逐页 JEV，按当前页评分独立决定是否 LLM 精修；不等全书 OCR 或全批 JEV。
+LLM prompt 只包含当前页评分，不披露邻页评分；邻页始终使用不可变初级内容。候选通过 schema、
+来源身份及页内关系校验后按序增量组段，跨页约束在组段时检查；闭合内容立即交付。
+最终 TOC 整理不阻塞正文/脚注回调，详见[设计取舍](../design/pdf-extraction-streaming.md)。
 JEV 与 LLM 使用不同供应商配额时，可分别传 `jev_executor` 与 `llm_executor`；传共同的
 `executor` 表示两者共享容量。AI 矫正必须显式传入执行器，不再提供各服务独立的数字并发默认值。
+
+
+将上例改成 `footnotes=False` 即可只精校正文，不提取脚注。两种精校模式复用同一条
+有界流式管道。关闭脚注时不增加脚注 OCR 轮次，也不创建 citation/reference 或脚注内容回调。
+启用精校时，第一轮 OCR 与已有缓存中的 footnote 来源仍作为候选保留；初级结果默认不输出
+这些候选，但 JEV 可指出误分类，LLM 可将误标的正文恢复为 paragraph。反向误入正文、且
+有明确语义证据属于脚注的完整块，可标为 ignored。不能仅凭页底、小字号或数字开头删正文；
+混合正文和脚注的块保留为正文，不整块丢弃。原始缓存、文本及来源身份不改写。
+没有 refinement 时仍按 OCR 原分类排除脚注；JEV 放行或允许精校失败降级时也不猜测恢复候选。
+旧缓存若已丢弃了误标文字，精校无法凭空救回，需用新分析目录重新 OCR。
+旧的 `FootnoteOptions` / `FootnoteRefinement` 嵌套配置需迁移为布尔 `footnotes`
+和独立的 `refinement=Refinement(...)`，不提供兼容别名。
+
+| footnotes | refinement | 处理方式 |
+| --- | --- | --- |
+| False | None | 普通 OCR + 算法分析 |
+| True | None | 脚注 OCR + 算法分析 |
+| False | Refinement(...) | 普通 OCR + JEV + 按需 LLM 页面精校 |
+| True | Refinement(...) | 脚注 OCR + JEV + 按需 LLM 页面精校 |
+
+页面精校使用库内部固定的分模式判定，`Refinement` 不接受 `risk_threshold`。
+关闭脚注时，JEV 分别核验自然段入向和来源归属，每次最多四个具名问题；收到全部
+请求分数后才采用该页判定。开启脚注时，沿用包含定义及引用关系的专用页级审核。
+分数不是经过校准的错误概率，也不设置精修配额。审核原则与限制见
+[JEV 结构审核](../design/jev-structural-review.md)。
+
+迁移时删除原配置中的 `risk_threshold`。`jev`、`llm` 之后的配置均使用关键字参数：
+
+```python
+refinement = Refinement(jev, llm, executor=executor, max_output_tokens=16000)
+```
+
+局部问题通过用户提供的 JEV executor 并发执行，不等待其他页。审核失败或分数不全
+按 analysis 错误策略处理，不能将缺失分数当作通过。精校覆盖无编号脚注续文，未确认
+起点的初级别名不作为不可更改的跨页事实。
 
 `extract_book_metadata` 默认关闭。开启后必须通过独立的 `metadata_llm` 参数显式提供 LLM，
 不会隐式复用 `toc_llm`。它会先向 LLM 提供前三个原始 OCR 页；模型可继续请求前部页面，但总数最多为
@@ -653,6 +688,7 @@ LLM(
     retry_interval_seconds=6.0,
     cache_path=None,
     log_dir_path=None,
+    failure_log_path=None,       # keyword-only; exhausted repair-loop evidence
     total_timeout=360.0,
     cleanup_timeout=5.0,
 )
@@ -816,3 +852,10 @@ fragment 身份和整数 OCR bbox 放在一起，`map_bbox(target_size)` 按实�
 
 
 统一策略、默认严格失败和全局全部降级的规则见 [错误处理](ERROR_HANDLING.md)。
+
+内容回调和进度独立及时交付；PAGE 完成与文件成功不同，PDF 回填只等关联页依赖。详细边界见 [流式说明](STREAMING.md)。
+
+
+LLM、JEV 和 OCR vendor 构造参数 `on_request` 可观察每次实际请求尝试，见[请求观察](REQUEST_OBSERVATIONS.md)。
+
+请求观察事件包含进程内 `call_id`，同一次调用的重试共用 ID；详见[请求观察](REQUEST_OBSERVATIONS.md)。
