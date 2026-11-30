@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a local, resumable DeepSeek + PaddleOCR job for one scanned PDF."""
+"""Run DeepSeek OCR, locate differences with PP-OCRv5, and save original crops for review."""
 import argparse
 from collections import Counter
 from contextlib import ExitStack
@@ -19,7 +19,7 @@ from deepseek import PROMPT, page_image, recognizer
 from fusion import apply, baseline, location, proposals, valid
 from searchable_pdf import write_searchable
 from split_runtime import recognise_on_two_devices
-from verify_lines import line_image
+from minicpm_review import DEFAULT_MODEL, DEFAULT_URL, profile, read_region, write_report
 
 SCHEMA = 1
 STAGES = ("deepseek", "paddle", "verify", "export")
@@ -162,37 +162,23 @@ def review_settings(path):
 
 
 def stage_verify(args,doc,pages,work,index,doc_key,decisions,tag):
-    with ExitStack() as stack:
-        infer = None
-        for i in pages:
-            dest = work/f"verified-{tag}"/f"{i}.json"
-            if dest.exists():
-                continue
-            bundle = read(work/"paddle"/f"{i}.json")
-            primary = bundle["primary"]
-            plan = proposals(primary,bundle["ref"],bundle["crops"],index.get(i,0))
-            picture = None
+    for i in pages:
+        dest = work/f"verified-{tag}"/f"{i}.json"
+        if dest.exists() and all("minicpm_error" not in item and (args.output/item["crop"]).is_file()
+                                 for item in read(dest)["review"]):
+            continue
+        bundle = read(work/"paddle"/f"{i}.json")
+        primary = bundle["primary"]
+        plan = proposals(primary,bundle["ref"],bundle["crops"],index.get(i,0))
+        page = doc[i-1]
 
-            def local(bounds):
-                nonlocal infer,picture
-                if picture is None:
-                    picture=page_image(doc[i-1])
-                crop = line_image(picture,bounds)
-                digest = hashlib.sha256(crop.tobytes()+str(crop.size).encode()).hexdigest()
-                checkpoint = work/"crop-reads"/f"{digest}.txt"
-                if not checkpoint.exists():
-                    if infer is None:
-                        infer = stack.enter_context(recognizer_for(args.deepseek_model,args.split))
-                    result = infer(crop,"<image>\nFree OCR.")
-                    if not isinstance(result,str):
-                        raise TypeError(f"Invalid crop response for page {i}")
-                    atomic(checkpoint,result)
-                return checkpoint.read_text(encoding="utf-8")
+        def local(bounds):
+            return read_region(page, bounds, args.output, args.minicpm_url, args.minicpm_model)
 
-            result = apply(primary,plan,local,decisions,doc_key)
-            save(dest,result)
-            count = Counter(x["status"] for x in result["review"])
-            print(f"verify {i} {dict(count)}",flush=True)
+        result = apply(primary,plan,local,decisions,doc_key)
+        save(dest,result)
+        count = Counter(x["status"] for x in result["review"])
+        print(f"verify {i} {dict(count)}",flush=True)
 
 
 def add_searchable_label(record, ref, label):
@@ -223,10 +209,11 @@ def stage_export(args,doc,pages,work,labels,tag):
         sections.append(f"## 印刷页码 {label}\n\n{body}".strip() if label else body)
         for d in record["review"]:
             review[d["status"]] += 1
-            if d["status"]=="unresolved":
-                details.append(dict(d,pdf_page=i,printed_page=label))
-        review["paddle_page_fallback"] += record.get("page_recovery",{}).get("method") in (
-            "independent_line_ocr","paddle_page_fallback")
+            details.append(dict(d,source_pdf=args.source.name,pdf_page=i,printed_page=label))
+            if "minicpm_error" in d:
+                review["minicpm_failed"] += 1
+        if record.get("page_recovery",{}).get("method") == "lines_pending_human_review":
+            review["primary_layout_failed"] += 1
     pdf_out = args.output/"可搜索.pdf"
     txt_out = args.output/"识别文本.md"
     with tempfile.TemporaryDirectory(dir=args.output) as folder:
@@ -247,9 +234,29 @@ def stage_export(args,doc,pages,work,labels,tag):
         os.replace(trial,pdf_out)
         title=" ".join(args.source.stem.split())
         atomic(txt_out,f"# {title}\n\n"+"\n\n---\n\n".join(sections)+"\n")
-        save(work/"unresolved.json",details)
+        for record, label in zip(records, printed, strict=True):
+            record.update(source_pdf=args.source.name, printed_page=label)
+        atomic(args.output/"pages.jsonl", "".join(json.dumps(r,ensure_ascii=False)+"\n" for r in records))
+        write_report(args.output, details)
+        save(work/"unresolved.json",[d for d in details if d["status"]=="unresolved"])
         save(work/"export.json",dict(pages=len(pages),**review))
     print(json.dumps({"pdf":str(pdf_out),"text":str(txt_out),"pages":len(pages),"review":dict(review)},ensure_ascii=False))
+
+
+def add_minicpm_options(parser):
+    parser.add_argument("--minicpm-review", action="store_true",
+                        help="Read the PP candidate crops with MiniCPM")
+    parser.add_argument("--minicpm-url", help="Enable MiniCPM review at this service URL")
+    parser.add_argument("--minicpm-model",
+                        default=os.environ.get("PDF_CRAFT_MINICPM_MODEL", DEFAULT_MODEL))
+
+
+def minicpm_url(args):
+    if args.minicpm_url is not None:
+        return args.minicpm_url
+    if args.minicpm_review:
+        return os.environ.get("PDF_CRAFT_MINICPM_URL", DEFAULT_URL)
+    return None
 
 
 def cli():
@@ -265,19 +272,21 @@ def cli():
     parser.add_argument("--decisions",type=Path,help="JSON candidate IDs to source-reviewed decisions")
     parser.add_argument("--split",action="store_true",help="Use two visible GPUs for DeepSeek")
     parser.add_argument("--paddle-cpu",action="store_true")
+    add_minicpm_options(parser)
     parser.add_argument("--deepseek-python",default=sys.executable)
     parser.add_argument("--deepseek-pythonpath")
     parser.add_argument("--paddle-python",default=sys.executable)
     parser.add_argument("--deepseek-devices")
     parser.add_argument("--paddle-devices")
     args=parser.parse_args()
+    args.minicpm_url = minicpm_url(args)
     for key in ("source","output","deepseek_model","paddle_model"):
         setattr(args,key,getattr(args,key).expanduser().resolve())
     if args.output==args.source.parent:
         parser.error("--output must be a separate job folder")
     if args.stage=="run":
         for stage in STAGES:
-            is_ds=stage in ("deepseek","verify")
+            is_ds=stage=="deepseek"
             env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1",
                  "OMP_NUM_THREADS":os.environ.get("OMP_NUM_THREADS","2")}
             device=args.deepseek_devices if is_ds else args.paddle_devices
@@ -296,6 +305,7 @@ def cli():
         pages=pages_for(args.pages,len(doc))
         index=index_map(args.index_range,len(doc))
         choices,tag=review_settings(args.decisions)
+        tag = profile(args.minicpm_url,args.minicpm_model)[:20] + "-" + tag
         work=args.output/".ocr-work"
         paths={"deepseek":"raw","paddle":"paddle","verify":f"verified-{tag}"}
         if args.stage=="status":

@@ -130,7 +130,14 @@ def index_candidates(record, ref, columns):
 
 def proposals(record, ref, crops, columns=0):
     if record.get("page_recovery", {}).get("method") in ("independent_line_ocr", "paddle_page_fallback"):
-        return []
+        # Old Paddle checkpoints contain whole-page fallback text. Treat each
+        # grounded line as a proposal, including when resuming an older job.
+        plan = [{"type": "page-line", "block": i, "bbox": b["bbox_0_999"][0], "text": b["text"]}
+                for i, b in enumerate(record["blocks"]) if b["text"].strip()]
+        record["blocks"] = [dict(b, text="") for b in record["blocks"]]
+        record["markdown"] = ""
+        record["page_recovery"]["method"] = "lines_pending_human_review"
+        return plan
     plan = list(image_candidates(record, ref, crops))
     if columns:
         plan.extend(index_candidates(record, ref, columns))
@@ -181,31 +188,36 @@ def classify(p, reading):
     return "unresolved"
 
 
+def candidate_id(document_key, record, p):
+    identity = [document_key, record["pdf_page"], record["blocks"][p["block"]]["text"], p]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
 def apply(record, plan, read_crop, decisions, document_key):
     additions = defaultdict(list)
     edits = defaultdict(list)
     audit = []
     for p in plan:
         i = p["block"]
-        identity = [document_key, record["pdf_page"], record["blocks"][i]["text"], p]
-        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        replacement = None
-        if key in decisions:
-            decision = decisions[key]
-            if isinstance(decision, dict):
-                replacement = decision["replacement"]
-                status, evidence = "accepted", replacement
-            else:
-                status, evidence = decision, ""
-            method = "original-image review"
-        elif p.get("concordant"):
-            status, evidence = "accepted", ""
-            method = "Paddle page and region agree"
+        key = candidate_id(document_key, record, p)
+        reading = read_crop(p["bbox"])
+        decision = decisions.get(key)
+        replacement = decision["replacement"] if isinstance(decision, dict) else None
+        status = ("accepted" if replacement is not None else decision) or "unresolved"
+        block_text = record["blocks"][i]["text"]
+        if p["type"].startswith("body-"):
+            start = p["offset"] if "offset" in p else p["start"]
+            end = p.get("end", start)
+            context = block_text[max(0,start-16):end+16]
         else:
-            evidence = read_crop(p["bbox"])
-            status = classify(p, evidence)
-            method = "DeepSeek reads original crop"
-        audit.append(dict(p, id=key, status=status, method=method, source_read=evidence))
+            context = block_text
+        item = dict(p, **reading, id=key, status=status,
+                    primary_context=context,
+                    agreement=classify(p, reading["source_read"]),
+                    method="original-image review" if decision else "pending human review")
+        if decision:
+            item["human_decision"] = decision
+        audit.append(item)
         if status!="accepted":
             continue
         if p["type"]=="body-insertion":
@@ -214,20 +226,33 @@ def apply(record, plan, read_crop, decisions, document_key):
             edits[i].append((p["start"],p["end"],replacement or p["addition"],audit[-1]))
         else:
             additions[i].append({"type":"text","text":replacement or p["text"],"bbox_0_999":[p["bbox"]],
-                                 "ocr_source":"source-verified PaddleOCR"})
+                                 "ocr_source":"human-reviewed scan"})
     output = []
+    original = [block["text"] for block in record["blocks"]]
+    segments = []
     for i,b in enumerate(record["blocks"]):
         last = len(b["text"])+1
         for a,z,value,item in sorted(edits[i],key=lambda e:e[0],reverse=True):
-            if z >= last:
+            if z > last or (a == z == last):
                 item["status"]="unresolved"
                 item["method"]="overlapping edits"
                 continue
             b["text"]=b["text"][:a]+value+b["text"][z:]
             last=a
         output.append(b)
-        output.extend(sorted(additions[i],key=lambda e:center(e["bbox_0_999"][0])[::-1]))
+        extra = sorted(additions[i],key=lambda e:center(e["bbox_0_999"][0])[::-1])
+        output.extend(extra)
+        segments.append("\n\n".join(t for t in [b["text"], *(e["text"] for e in extra)] if t))
     record["blocks"] = output
-    record["markdown"] = "\n\n".join(b["text"] for b in output if b["text"].strip())
+    if any(item["status"] == "accepted" for item in audit):
+        # Replace the original blocks in place to preserve whitespace between them.
+        source, cursor, pieces = record["markdown"], 0, []
+        for before, after in zip(original, segments, strict=True):
+            start = source.find(before, cursor) if before else cursor
+            if start < 0:
+                raise ValueError("Cannot anchor a reviewed block in the primary Markdown")
+            pieces.extend((source[cursor:start], after if before else ("\n\n" + after if after else "")))
+            cursor = start + len(before)
+        record["markdown"] = "".join(pieces) + source[cursor:]
     record["review"] = audit
     return record
