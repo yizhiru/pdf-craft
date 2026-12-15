@@ -1,4 +1,4 @@
-"""Save PP-OCRv5 candidate crops and optionally transcribe them with MiniCPM."""
+"""Save PP-OCR candidate crops and optionally transcribe them with MiniCPM."""
 import base64
 import hashlib
 import html

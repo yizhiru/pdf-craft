@@ -1,4 +1,4 @@
-"""Coordinate-bearing PP-OCRv5 reads from full pages and image regions."""
+"""Coordinate-bearing PP-OCR reads from full pages and image regions."""
 from pathlib import Path
 
 import cv2
@@ -9,7 +9,25 @@ from rapidocr import ModelType, OCRVersion, RapidOCR
 from rapidocr.inference_engine.onnxruntime.main import ONNXRuntimeError
 
 
-def engine(model_dir, cpu=False):
+def model_pair(model_dir):
+    """Require a single matched detector/recognizer pair, independent of folder name."""
+    pairs = []
+    for label, pattern in (("PP-OCRv5 Server", "ch_PP-OCRv5_{}_server.onnx"),
+                           ("PP-OCRv6 Medium", "PP-OCRv6_{}_medium.onnx")):
+        paths = {stage: model_dir / pattern.format(stage.lower()) for stage in ("Det", "Rec")}
+        if all(path.is_file() for path in paths.values()):
+            pairs.append((label, paths))
+    if len(pairs) != 1:
+        raise ValueError(f"Expected one PP-OCRv5 Server or PP-OCRv6 Medium ONNX pair in {model_dir}")
+    return pairs[0]
+
+
+def engine(pair, cpu=False):
+    label, paths = pair
+    if label == "PP-OCRv6 Medium":
+        version, model_type = OCRVersion.PPOCRV6, ModelType.MEDIUM
+    else:
+        version, model_type = OCRVersion.PPOCRV5, ModelType.SERVER
     opts = {
         "Global.use_cls": False, "Global.text_score": .24, "Global.log_level": "warning",
         "Det.limit_type": "max", "Det.limit_side_len": 1120,
@@ -18,10 +36,10 @@ def engine(model_dir, cpu=False):
         "EngineConfig.onnxruntime.intra_op_num_threads": 3,
         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
     }
-    for stage in ("Det", "Rec"):
-        opts[f"{stage}.model_path"] = str(model_dir / f"ch_PP-OCRv5_{stage.lower()}_server.onnx")
-        opts[f"{stage}.model_type"] = ModelType.SERVER
-        opts[f"{stage}.ocr_version"] = OCRVersion.PPOCRV5
+    for stage, path in paths.items():
+        opts[f"{stage}.model_path"] = str(path)
+        opts[f"{stage}.model_type"] = model_type
+        opts[f"{stage}.ocr_version"] = version
     if not cpu and "CUDAExecutionProvider" in ort.get_available_providers():
         if hasattr(ort, "preload_dlls"):
             ort.preload_dlls(directory="")
@@ -36,9 +54,10 @@ def engine(model_dir, cpu=False):
 
 class PaddleReader:
     def __init__(self, model_dir, cpu=False):
-        self.model_dir = Path(model_dir)
+        self.pair = model_pair(Path(model_dir))
+        self.label = self.pair[0]
         self.cpu = cpu
-        self.model = engine(self.model_dir, cpu)
+        self.model = engine(self.pair, cpu)
         self.backup = None
 
     def read(self, page, scale=2.75, bbox=None):
@@ -60,7 +79,7 @@ class PaddleReader:
             if self.cpu or not any(w in str(exc).lower() for w in ("cuda", "cudnn", "memory", "allocat")):
                 raise
             if self.backup is None:
-                self.backup = engine(self.model_dir, cpu=True)
+                self.backup = engine(self.pair, cpu=True)
             ans = self.backup(bgr)
         return [
             {"line": i+1, "text": t, "confidence": float(ans.scores[i]),

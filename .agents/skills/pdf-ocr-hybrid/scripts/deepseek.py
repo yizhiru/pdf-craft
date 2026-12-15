@@ -55,7 +55,7 @@ def independent_blocks(ref):
                 round(999 * max(yy) / ref["height_pt"], 3)]
         if rect[2] > rect[0] and rect[3] > rect[1]:
             blocks.append({"type": "text", "bbox_0_999": [rect], "text": text,
-                           "ocr_source": "PP-OCRv5 Server", "confidence": line["confidence"]})
+                           "ocr_source": ref.get("model", "PP-OCRv5 Server"), "confidence": line["confidence"]})
     return blocks
 
 
@@ -84,7 +84,7 @@ def recover_invalid_layout(record, ref, page_rect):
                     reason = str(error)
                     break
                 block["bbox_0_999"] = candidates[0]["bbox_0_999"]
-                block["bbox_source"] = "PP-OCRv5 Server"
+                block["bbox_source"] = ref.get("model", "PP-OCRv5 Server")
                 matched.append(idx)
         if matched and reason is None:
             record["page_recovery"] = {"method": "independent_line_coordinates", "blocks": matched}

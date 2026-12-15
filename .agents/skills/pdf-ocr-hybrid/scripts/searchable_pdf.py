@@ -94,6 +94,7 @@ def text_runs(page, record):
                                     box.y0
                                     + box.height * (row_id + 1) / len(table.rows),
                                 ),
+                                False,
                             )
                 continue
         lines = [
@@ -101,6 +102,9 @@ def text_runs(page, record):
             for line in text.splitlines()
             if line.strip()
         ]
+        if block.get("vertical"):
+            yield "".join(lines), box, True
+            continue
         if len(lines) == 1:
             width_em = sum(
                 1 if unicodedata.east_asian_width(c) in ("W", "F") else 0.55
@@ -118,6 +122,7 @@ def text_runs(page, record):
                         box.x1,
                         box.y0 + (i + 1) * box.height / len(lines),
                     ),
+                    False,
                 )
 
 
@@ -141,7 +146,7 @@ def write_searchable(source, records, output, labels):
              for i, label in enumerate(labels)]
         )
         runs = [list(text_runs(doc[i].rect, r)) for i, r in enumerate(records)]
-        chars = sorted({c for run in runs for s, _ in run for c in s})
+        chars = sorted({c for run in runs for s, _, _ in run for c in s})
         if len(chars) > 65535:
             raise ValueError("Text layer exceeds CID font capacity")
         ids = {c: i for i, c in enumerate(chars, 1)}
@@ -155,10 +160,16 @@ def write_searchable(source, records, output, labels):
             overlay = overlays.new_page(width=rect.width, height=rect.height)
             overlays.xref_set_key(overlay.xref, "Resources", f"{resources} 0 R")
             body = ["q", "BT", "/OCR 1 Tf", "3 Tr"]
-            for text, box in run:
+            for text, box, vertical in run:
+                encoded = "".join(f"{ids[ch]:04x}" for ch in text)
+                if vertical:
+                    # The glyphless font advances by half an em along the text axis.
+                    x = box.x0 + 0.15 * box.width
+                    y = rect.height - box.y0
+                    body.append(f"0 {-2*box.height/len(text):.6f} {box.width:.6f} 0 {x:.6f} {y:.6f} Tm <{encoded}> Tj")
+                    continue
                 scale_x = 2 * box.width / len(text)
                 y = rect.height - box.y1 + 0.15 * box.height
-                encoded = "".join(f"{ids[ch]:04x}" for ch in text)
                 body.append(
                     f"{scale_x:.6f} 0 0 {box.height:.6f} {box.x0:.6f} {y:.6f} Tm <{encoded}> Tj"
                 )
